@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 
 use dtnpm_core::pacing::LeakyBucket;
@@ -24,6 +24,22 @@ use hardy_ltp::types::{EngineId, SessionId};
 use crate::cla::engine_id_to_cla_address;
 use crate::config::{Config, TransportMode};
 use crate::error::{Error, Result};
+
+/// Live telemetry snapshot exposed by the LTP driver.
+#[derive(Debug, Clone, Default)]
+pub struct LtpDriverSnapshot {
+    pub transport_connected: bool,
+    pub last_error: Option<String>,
+    pub active_tx_sessions: usize,
+    pub active_rx_sessions: usize,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub rtx_count: u64,
+    pub turnaround: Option<dtnpm_core::cla_supervisor::LtpTurnaroundDto>,
+    pub kiss_hw: dtnpm_core::kiss_hw::KissHardwareState,
+    pub ptt_tx: bool,
+    pub updated_at_ms: u64,
+}
 
 /// Commands sent to the driver actor from the CLA interface.
 pub enum DriverCommand {
@@ -49,6 +65,13 @@ pub enum DriverCommand {
         rtt: Duration,
         ack_margin: Duration,
     },
+    /// Send a KISS `SetHardware (0x06)` or timing command.
+    ApplyKissHardware {
+        req: dtnpm_core::kiss_hw::KissHardwareRequest,
+        reply_tx: oneshot::Sender<std::result::Result<(), String>>,
+    },
+    /// Abort active TX sessions immediately.
+    AbortActiveSessions { reply_tx: oneshot::Sender<()> },
     /// Gracefully shutdown the driver task.
     Shutdown,
 }
@@ -215,6 +238,8 @@ pub struct Driver {
     sink: Arc<dyn Sink>,
     tasks: Arc<TaskPool>,
     cmd_rx: mpsc::Receiver<DriverCommand>,
+    abort_notify: Arc<tokio::sync::Notify>,
+    telemetry_tx: watch::Sender<LtpDriverSnapshot>,
     start_time: Instant,
     static_peers: HashMap<EngineId, SocketAddr>,
     allow_ip_migration_peers: HashSet<EngineId>,
@@ -348,17 +373,51 @@ impl HalfDuplexPacer {
             self.pause_deadline
         }
     }
+
+    fn clear_pause(&mut self) {
+        self.pause_deadline = None;
+    }
+
+    fn turnaround_dto(&self) -> Option<dtnpm_core::cla_supervisor::LtpTurnaroundDto> {
+        let now = tokio::time::Instant::now();
+        if !self.is_paused(now) {
+            return None;
+        }
+        let (mode, total_dur) = match self.mode {
+            crate::config::TurnaroundMode::WaitForReport => {
+                ("wait-for-report", self.turnaround_timeout)
+            }
+            crate::config::TurnaroundMode::FixedDwell => ("fixed-dwell", self.dwell_time),
+        };
+        let elapsed_ms = self
+            .pause_deadline
+            .map(|dl| {
+                total_dur
+                    .saturating_sub(dl.saturating_duration_since(now))
+                    .as_millis() as u64
+            })
+            .unwrap_or(0);
+        Some(dtnpm_core::cla_supervisor::LtpTurnaroundDto {
+            mode: mode.to_string(),
+            waiting: true,
+            elapsed_ms,
+            timeout_ms: total_dur.as_millis() as u64,
+        })
+    }
 }
 
 impl Driver {
     /// Spawns the driver task based on configuration.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         config: Config,
         allow_unauthenticated_udp: bool,
         sink: Arc<dyn Sink>,
         cmd_rx: mpsc::Receiver<DriverCommand>,
+        abort_notify: Arc<tokio::sync::Notify>,
         addr_tx: oneshot::Sender<std::io::Result<SocketAddr>>,
         tasks: Arc<TaskPool>,
+        telemetry_tx: watch::Sender<LtpDriverSnapshot>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let start_time = Instant::now();
@@ -397,6 +456,8 @@ impl Driver {
                 sink,
                 tasks,
                 cmd_rx,
+                abort_notify,
+                telemetry_tx,
                 start_time,
                 static_peers,
                 allow_ip_migration_peers,
@@ -462,6 +523,7 @@ impl Driver {
                 turnaround_mode,
                 turnaround_timeout,
                 dwell_time,
+                hardware_profile,
             } => {
                 let pacing = KissPacingConfig {
                     min_frame_len,
@@ -479,6 +541,7 @@ impl Driver {
                     reconnect_initial_delay,
                     reconnect_max_delay,
                     pacing,
+                    hardware_profile,
                     addr_tx,
                 )
                 .await
@@ -506,6 +569,13 @@ impl Driver {
             }
         };
         let _ = addr_tx.send(Ok(local_addr));
+        {
+            let mut st = self.telemetry_tx.borrow().clone();
+            st.transport_connected = true;
+            st.last_error = None;
+            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+            let _ = self.telemetry_tx.send(st);
+        }
         info!("LTP UDP transport listening on {local_addr}");
 
         let mut rx_buf = vec![0u8; 65536];
@@ -686,6 +756,7 @@ impl Driver {
         reconnect_initial_delay: Duration,
         reconnect_max_delay: Duration,
         pacing: KissPacingConfig,
+        hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile,
         addr_tx: oneshot::Sender<std::io::Result<SocketAddr>>,
     ) -> Result<()> {
         // Signal server address immediately so on_register does not block
@@ -719,6 +790,13 @@ impl Driver {
                     info!("connected to KISS TCP server at {server_addr}");
                     // Reset backoff delay on successful connection
                     current_delay = reconnect_initial_delay;
+                    {
+                        let mut st = self.telemetry_tx.borrow().clone();
+                        st.transport_connected = true;
+                        st.last_error = None;
+                        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                        let _ = self.telemetry_tx.send(st);
+                    }
 
                     // Disable Nagle's algorithm for timely transmission of small frames (ACKs/checkpoints)
                     let _ = stream.set_nodelay(true);
@@ -742,7 +820,15 @@ impl Driver {
                             encode_frame(port, Command::Data, &payload, &mut frame);
 
                             if let Some(ref mut shaper) = leaky_bucket {
-                                shaper.acquire(frame.len()).await;
+                                let aborted = tokio::select! {
+                                    _ = shaper.acquire(frame.len()) => false,
+                                    _ = self.abort_notify.notified() => true,
+                                };
+                                if aborted {
+                                    pacer.clear_pause();
+                                    write_err = true;
+                                    break;
+                                }
                             }
 
                             if let Err(e) = writer.write_all(&frame).await {
@@ -797,6 +883,12 @@ impl Driver {
                                     match read_res {
                                         Ok(0) => {
                                             warn!("KISS TCP server at {server_addr} closed connection (EOF)");
+                                            let mut st = self.telemetry_tx.borrow().clone();
+                                            st.transport_connected = false;
+                                            st.ptt_tx = false;
+                                            st.turnaround = None;
+                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                                            let _ = self.telemetry_tx.send(st);
                                             break "server closed connection (EOF)";
                                         }
                                         Ok(n) => {
@@ -810,26 +902,66 @@ impl Driver {
 
                                             // Extract all complete KISS frames with linear O(N) cursor traversal
                                             let mut offset = 0;
-                                            while let Ok(Some((frame, consumed))) = decode_frame(&kiss_accumulator[offset..]) {
-                                                offset += consumed;
-                                                if frame.command == Command::Data {
-                                                    if is_report_segment(&frame.payload) {
-                                                        pacer.on_report_received();
-                                                    }
-                                                    let now = self.now_micros();
-                                                    // Dynamic peer identification on KISS frames (supports shared TNC / multi-station)
-                                                    let peer_engine = if let Ok(session) = Segment::peek_session(&frame.payload) {
-                                                        if session.originator != self.config.engine_id {
-                                                            session.originator
-                                                        } else if let Some(peer) = self.engine.peer_for_session(&session) {
-                                                            peer
-                                                        } else {
-                                                            self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
+                                            while offset < kiss_accumulator.len() {
+                                                match decode_frame(&kiss_accumulator[offset..]) {
+                                                    Ok(Some((frame, consumed))) => {
+                                                        offset += consumed;
+                                                        if frame.port != port {
+                                                            continue;
                                                         }
-                                                    } else {
-                                                        self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
-                                                    };
-                                                    let _ = self.engine.handle_incoming_segment(peer_engine, &frame.payload, now);
+                                                        if frame.command == Command::Data {
+                                                            if is_report_segment(&frame.payload) {
+                                                                pacer.on_report_received();
+                                                            }
+                                                            let now = self.now_micros();
+                                                            // Dynamic peer identification on KISS frames (supports shared TNC / multi-station)
+                                                            let peer_engine = if let Ok(session) = Segment::peek_session(&frame.payload) {
+                                                                if session.originator != self.config.engine_id {
+                                                                    session.originator
+                                                                } else if let Some(peer) = self.engine.peer_for_session(&session) {
+                                                                    peer
+                                                                } else {
+                                                                    self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
+                                                                }
+                                                            } else {
+                                                                self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
+                                                            };
+                                                            let _ = self.engine.handle_incoming_segment(peer_engine, &frame.payload, now);
+                                                            let mut st = self.telemetry_tx.borrow().clone();
+                                                            st.transport_connected = true;
+                                                            st.rx_frames = st.rx_frames.saturating_add(1);
+                                                            st.active_tx_sessions = self.engine.active_send_sessions();
+                                                            st.active_rx_sessions = self.engine.active_recv_sessions();
+                                                            st.turnaround = pacer.turnaround_dto();
+                                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                                                            let _ = self.telemetry_tx.send(st);
+                                                        } else if frame.command == Command::SetHardware {
+                                                            let decoded = dtnpm_core::kiss_hw::decode_hardware_payload(
+                                                                hardware_profile,
+                                                                &frame.payload,
+                                                            );
+                                                            let mut st = self.telemetry_tx.borrow().clone();
+                                                            st.transport_connected = true;
+                                                            st.kiss_hw.apply_decoded(
+                                                                decoded,
+                                                                dtnpm_core::cla_supervisor::now_epoch_ms(),
+                                                            );
+                                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                                                            let _ = self.telemetry_tx.send(st);
+                                                        }
+                                                    }
+                                                    Ok(None) => break,
+                                                    Err(_) => {
+                                                        // Skip malformed bytes up to the next FEND (0xC0) so decoder never stalls
+                                                        if let Some(rel) = kiss_accumulator[offset + 1..]
+                                                            .iter()
+                                                            .position(|&b| b == 0xC0)
+                                                        {
+                                                            offset += 1 + rel;
+                                                        } else {
+                                                            offset = kiss_accumulator.len();
+                                                        }
+                                                    }
                                                 }
                                             }
                                             if offset > 0 {
@@ -852,8 +984,31 @@ impl Driver {
                                     let Some(cmd) = cmd else {
                                         break 'reconnect_loop;
                                     };
-                                    if !self.handle_command(cmd).await? {
-                                        break 'reconnect_loop;
+                                    match cmd {
+                                        DriverCommand::ApplyKissHardware { req, reply_tx } => {
+                                            let res = match dtnpm_core::kiss_hw::build_kiss_hardware_frames(port, &req) {
+                                                Ok(bytes) => match writer.write_all(&bytes).await {
+                                                    Ok(()) => {
+                                                        let _ = writer.flush().await;
+                                                        Ok(())
+                                                    }
+                                                    Err(e) => Err(format!("KISS write error: {e}")),
+                                                },
+                                                Err(e) => Err(e),
+                                            };
+                                            let _ = reply_tx.send(res);
+                                        }
+                                        DriverCommand::AbortActiveSessions { reply_tx } => {
+                                            pacer.clear_pause();
+                                            if !self.handle_command(DriverCommand::AbortActiveSessions { reply_tx }).await? {
+                                                break 'reconnect_loop;
+                                            }
+                                        }
+                                        other => {
+                                            if !self.handle_command(other).await? {
+                                                break 'reconnect_loop;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -867,7 +1022,14 @@ impl Driver {
                                     encode_frame(port, Command::Data, &payload, &mut frame);
 
                                     if let Some(ref mut shaper) = leaky_bucket {
-                                        shaper.acquire(frame.len()).await;
+                                        let aborted = tokio::select! {
+                                            _ = shaper.acquire(frame.len()) => false,
+                                            _ = self.abort_notify.notified() => true,
+                                        };
+                                        if aborted {
+                                            pacer.clear_pause();
+                                            break;
+                                        }
                                     }
 
                                     if let Err(e) = writer.write_all(&frame).await {
@@ -877,6 +1039,20 @@ impl Driver {
 
                                     if is_cp {
                                         pacer.on_checkpoint_sent();
+                                    }
+                                    {
+                                        let mut st = self.telemetry_tx.borrow().clone();
+                                        st.transport_connected = true;
+                                        st.tx_frames = st.tx_frames.saturating_add(1);
+                                        st.active_tx_sessions = self.engine.active_send_sessions();
+                                        st.active_rx_sessions = self.engine.active_recv_sessions();
+                                        st.turnaround = pacer.turnaround_dto();
+                                        st.ptt_tx = st.active_tx_sessions > 0;
+                                        st.updated_at_ms =
+                                            dtnpm_core::cla_supervisor::now_epoch_ms();
+                                        let _ = self.telemetry_tx.send(st);
+                                    }
+                                    if is_cp {
                                         break;
                                     }
                                 }
@@ -884,6 +1060,14 @@ impl Driver {
 
                             self.drain_notices().await?;
                         };
+                        {
+                            let mut st = self.telemetry_tx.borrow().clone();
+                            st.transport_connected = false;
+                            st.ptt_tx = false;
+                            st.last_error = Some(disconnect_reason.to_string());
+                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                            let _ = self.telemetry_tx.send(st);
+                        }
                         debug!(
                             "KISS TCP session ended ({disconnect_reason}); will reconnect with backoff"
                         );
@@ -1017,6 +1201,32 @@ impl Driver {
                 let ack_margin_micros = u64::try_from(ack_margin.as_micros()).unwrap_or(u64::MAX);
                 self.engine
                     .set_peer_timing(engine_id, rtt_micros, ack_margin_micros);
+                Ok(true)
+            }
+            DriverCommand::ApplyKissHardware { req: _, reply_tx } => {
+                let _ = reply_tx.send(Err(
+                    "KISS SetHardware requires an active KISS TCP connection".to_string(),
+                ));
+                Ok(true)
+            }
+            DriverCommand::AbortActiveSessions { reply_tx } => {
+                self.engine.abort_all_sessions();
+                for (_, bundle_id) in self.pending_transfers.drain() {
+                    let _ = self
+                        .sink
+                        .transfer_outcome(&bundle_id, TransferOutcome::Failed)
+                        .await;
+                }
+                {
+                    let mut st = self.telemetry_tx.borrow().clone();
+                    st.ptt_tx = false;
+                    st.active_tx_sessions = 0;
+                    st.active_rx_sessions = 0;
+                    st.turnaround = None;
+                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                    let _ = self.telemetry_tx.send(st);
+                }
+                let _ = reply_tx.send(());
                 Ok(true)
             }
             DriverCommand::Shutdown => {

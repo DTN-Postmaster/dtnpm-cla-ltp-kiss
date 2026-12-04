@@ -73,10 +73,16 @@ pub struct PeerEntry {
     #[cfg_attr(feature = "serde", serde(default))]
     pub node_id: Option<NodeId>,
     /// Estimated nominal round-trip time for this peer (e.g. GEO ~500ms, cislunar ~3s).
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "dtnpm_core::duration::serde_duration_opt")
+    )]
     pub rtt: Option<Duration>,
     /// Extra margin added to retransmission timers for this peer.
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, with = "dtnpm_core::duration::serde_duration_opt")
+    )]
     pub ack_margin: Option<Duration>,
     /// Allow this peer's source IP address to change dynamically over UDP.
     ///
@@ -177,6 +183,9 @@ pub enum TransportMode {
             )
         )]
         dwell_time: Duration,
+        /// KISS `SetHardware (0x06)` dialect profile (default: `auto`).
+        #[cfg_attr(feature = "serde", serde(default))]
+        hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile,
     },
 }
 
@@ -197,6 +206,7 @@ impl TransportMode {
             turnaround_mode: TurnaroundMode::default(),
             turnaround_timeout: default_turnaround_timeout(),
             dwell_time: default_dwell_time(),
+            hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile::Auto,
         }
     }
 
@@ -221,6 +231,7 @@ impl TransportMode {
             turnaround_mode: TurnaroundMode::default(),
             turnaround_timeout: default_turnaround_timeout(),
             dwell_time: default_dwell_time(),
+            hardware_profile: dtnpm_core::kiss_hw::KissHardwareProfile::Auto,
         }
     }
 

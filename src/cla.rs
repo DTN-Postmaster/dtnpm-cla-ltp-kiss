@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info};
 
 use hardy_async::TaskPool;
@@ -21,7 +21,7 @@ use hardy_bpv7::eid::NodeId;
 use hardy_ltp::types::EngineId;
 
 use crate::config::Config;
-use crate::driver::{Driver, DriverCommand};
+use crate::driver::{Driver, DriverCommand, LtpDriverSnapshot};
 use crate::error::{Error, Result};
 
 /// Inner state of the LTP CLA.
@@ -29,6 +29,8 @@ struct ClaInner {
     sink: Arc<dyn Sink>,
     tasks: Arc<TaskPool>,
     cmd_tx: mpsc::Sender<DriverCommand>,
+    abort_notify: Arc<tokio::sync::Notify>,
+    telemetry_rx: watch::Receiver<LtpDriverSnapshot>,
     local_addr: SocketAddr,
     max_bundle_size: Option<NonZeroU64>,
     _driver_handle: tokio::task::JoinHandle<()>,
@@ -130,16 +132,17 @@ impl LtpCla {
             mappings.insert(ClaAddress::Tcp(addr), engine_id);
         }
 
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
+        let inner_refs = {
+            let inner_guard = self.inner.read().await;
+            inner_guard
+                .as_ref()
+                .map(|inner| (inner.sink.clone(), inner.cmd_tx.clone()))
+        };
+        if let Some((sink, cmd_tx)) = inner_refs {
             if let Some(ref nid) = node_id {
-                let _ = inner
-                    .sink
-                    .add_peer(cla_addr, std::slice::from_ref(nid))
-                    .await;
+                let _ = sink.add_peer(cla_addr, std::slice::from_ref(nid)).await;
             }
-            inner
-                .cmd_tx
+            cmd_tx
                 .send(DriverCommand::RegisterPeer {
                     engine_id,
                     addr,
@@ -161,11 +164,15 @@ impl LtpCla {
             .retain(|_, &mut mapped| mapped != engine_id);
         self.peer_timings.write().await.remove(&engine_id);
 
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
-            let _ = inner.sink.remove_peer(&cla_addr).await;
-            inner
-                .cmd_tx
+        let inner_refs = {
+            let inner_guard = self.inner.read().await;
+            inner_guard
+                .as_ref()
+                .map(|inner| (inner.sink.clone(), inner.cmd_tx.clone()))
+        };
+        if let Some((sink, cmd_tx)) = inner_refs {
+            let _ = sink.remove_peer(&cla_addr).await;
+            cmd_tx
                 .send(DriverCommand::UnregisterPeer { engine_id })
                 .await
                 .map_err(|_| Error::DriverClosed)?;
@@ -185,10 +192,12 @@ impl LtpCla {
             .write()
             .await
             .insert(engine_id, (rtt, ack_margin));
-        let inner_guard = self.inner.read().await;
-        if let Some(inner) = inner_guard.as_ref() {
-            inner
-                .cmd_tx
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            inner_guard.as_ref().map(|inner| inner.cmd_tx.clone())
+        };
+        if let Some(cmd_tx) = cmd_tx {
+            cmd_tx
                 .send(DriverCommand::SetPeerTiming {
                     engine_id,
                     rtt,
@@ -200,11 +209,74 @@ impl LtpCla {
         Ok(())
     }
 
+    /// Returns the latest telemetry snapshot from the LTP driver.
+    pub async fn telemetry_snapshot(&self) -> LtpDriverSnapshot {
+        let inner_guard = self.inner.read().await;
+        if let Some(ref inner) = *inner_guard {
+            inner.telemetry_rx.borrow().clone()
+        } else {
+            let mut snap = LtpDriverSnapshot::default();
+            if let crate::config::TransportMode::KissTcp {
+                hardware_profile, ..
+            } = self.config.transport
+            {
+                snap.kiss_hw =
+                    dtnpm_core::kiss_hw::KissHardwareState::with_profile(hardware_profile);
+            }
+            snap
+        }
+    }
+
+    /// Sends a KISS `SetHardware (0x06)` or timing command to the LTP KISS driver.
+    pub async fn apply_kiss_hardware(
+        &self,
+        req: dtnpm_core::kiss_hw::KissHardwareRequest,
+    ) -> std::result::Result<(), String> {
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard
+                .as_ref()
+                .ok_or_else(|| "LTP CLA not registered".to_string())?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::ApplyKissHardware { req, reply_tx })
+            .await
+            .map_err(|_| "LTP driver closed".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "LTP driver dropped reply".to_string())?
+    }
+
+    /// Aborts any active LTP TX sessions.
+    pub async fn abort_active_sessions(&self) -> std::result::Result<(), String> {
+        let (cmd_tx, abort_notify) = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard
+                .as_ref()
+                .ok_or_else(|| "LTP CLA not registered".to_string())?;
+            (inner.cmd_tx.clone(), inner.abort_notify.clone())
+        };
+        abort_notify.notify_waiters();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::AbortActiveSessions { reply_tx })
+            .await
+            .map_err(|_| "LTP driver closed".to_string())?;
+        let _ = reply_rx.await;
+        Ok(())
+    }
+
     /// Unregisters this CLA from the BPA and shuts down the background driver.
     pub async fn unregister(&self) {
-        let mut inner_guard = self.inner.write().await;
-        if let Some(inner) = inner_guard.take() {
+        let inner = {
+            let mut inner_guard = self.inner.write().await;
+            inner_guard.take()
+        };
+        if let Some(inner) = inner {
             inner.sink.unregister().await;
+            inner.abort_notify.notify_waiters();
             let _ = inner.cmd_tx.send(DriverCommand::Shutdown).await;
             let _ = inner._driver_handle.await;
             inner.tasks.shutdown().await;
@@ -229,13 +301,17 @@ impl Cla for LtpCla {
         let (addr_tx, addr_rx) = oneshot::channel();
 
         let tasks = Arc::new(TaskPool::new());
+        let abort_notify = Arc::new(tokio::sync::Notify::new());
+        let (telemetry_tx, telemetry_rx) = watch::channel(LtpDriverSnapshot::default());
         let driver_handle = Driver::spawn(
             self.config.clone(),
             self.allow_unauthenticated_udp,
             sink.clone(),
             cmd_rx,
+            abort_notify.clone(),
             addr_tx,
             tasks.clone(),
+            telemetry_tx,
         );
         let local_addr = match addr_rx.await {
             Ok(Ok(addr)) => addr,
@@ -317,6 +393,8 @@ impl Cla for LtpCla {
             sink,
             tasks,
             cmd_tx,
+            abort_notify,
+            telemetry_rx,
             local_addr,
             max_bundle_size,
             _driver_handle: driver_handle,
@@ -325,8 +403,12 @@ impl Cla for LtpCla {
 
     async fn on_unregister(&self) {
         info!("unregistering LTP CLA from BPA");
-        let mut inner_guard = self.inner.write().await;
-        if let Some(inner) = inner_guard.take() {
+        let inner = {
+            let mut inner_guard = self.inner.write().await;
+            inner_guard.take()
+        };
+        if let Some(inner) = inner {
+            inner.abort_notify.notify_waiters();
             let _ = inner.cmd_tx.send(DriverCommand::Shutdown).await;
             let _ = inner._driver_handle.await;
             inner.tasks.shutdown().await;

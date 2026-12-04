@@ -171,6 +171,19 @@ impl Engine {
         }
     }
 
+    /// Aborts all active send and receive sessions and clears pending outbound segments and timers.
+    pub fn abort_all_sessions(&mut self) {
+        for &sid in self.send_sessions.keys() {
+            self.timer_table.cancel_session(sid);
+        }
+        for &sid in self.recv_sessions.keys() {
+            self.timer_table.cancel_session(sid);
+        }
+        self.send_sessions.clear();
+        self.recv_sessions.clear();
+        self.outbound.clear();
+    }
+
     /// Returns the timing parameters (RTT and ACK margin) for `peer`.
     ///
     /// If no peer-specific timing has been configured, returns the default
