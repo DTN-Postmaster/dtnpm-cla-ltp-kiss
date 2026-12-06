@@ -197,7 +197,7 @@ To validate RFC 5326 compliance without waiting for the network CLA or a heavy e
 ### 5.4 Level 4: UDP Loopback & Local KISS Client/Server
 
 - Integration into the Hardy BPA runtime (`hardy_bpa::cla::Cla`).
-- *UDP Test*: Two BPA instances listening on ephemeral UDP ports `127.0.0.1:0`. Routing a complete bundle to the remote EID and verifying [`ForwardBundleResult::Accepted`](file:///home/loic/projets/hardy/bpa/src/cla/mod.rs#L195) and [`TransferOutcome::Completed`](file:///home/loic/projets/hardy/bpa/src/cla/mod.rs#L211) outcomes.
+- *UDP Test*: Two BPA instances listening on ephemeral UDP ports `127.0.0.1:0`. Routing a complete bundle to the remote EID and verifying [`ForwardBundleResult::Accepted`](https://github.com/loic-fejoz/hardy/blob/main-dtnpm/bpa/src/cla/mod.rs) and [`TransferOutcome::Completed`](https://github.com/loic-fejoz/hardy/blob/main-dtnpm/bpa/src/cla/mod.rs) outcomes.
 - *KISS Test*: Starting a local TCP server task simulating a KISS TNC, verifying proper connection of the Hardy CLA client, correct framing, and bundle exchange.
 
 ### 5.5 Level 5: External Interoperability Validation (ION-DTN & Wireshark)
