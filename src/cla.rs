@@ -62,6 +62,7 @@ pub struct LtpCla {
     inner: Arc<RwLock<Option<ClaInner>>>,
     peer_mappings: Arc<RwLock<HashMap<ClaAddress, EngineId>>>,
     peer_timings: Arc<RwLock<HashMap<EngineId, (Duration, Duration)>>>,
+    initial_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LtpCla {
@@ -80,7 +81,14 @@ impl LtpCla {
             inner: Arc::new(RwLock::new(None)),
             peer_mappings: Arc::new(RwLock::new(HashMap::new())),
             peer_timings: Arc::new(RwLock::new(peer_timings)),
+            initial_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Configures whether the driver starts dormant/paused before `on_register` is called.
+    pub fn set_initial_paused(&self, paused: bool) {
+        self.initial_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
     }
 
     /// Enables or disables unauthenticated dynamic UDP peer discovery and cross-IP peer migrations.
@@ -268,6 +276,44 @@ impl LtpCla {
         Ok(())
     }
 
+    /// Pauses the driver (`PAUSED_BY_USER`): aborts active TX sessions, drops inbound segments,
+    /// rejects outbound forwards, and resets reconnect backoff.
+    pub async fn pause(&self) -> std::result::Result<(), String> {
+        let (cmd_tx, abort_notify) = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard
+                .as_ref()
+                .ok_or_else(|| "LTP CLA not registered".to_string())?;
+            (inner.cmd_tx.clone(), inner.abort_notify.clone())
+        };
+        abort_notify.notify_waiters();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::Pause { reply_tx })
+            .await
+            .map_err(|_| "LTP driver closed".to_string())?;
+        let _ = reply_rx.await;
+        Ok(())
+    }
+
+    /// Resumes the driver from `PAUSED_BY_USER`, re-enabling inbound/outbound and resetting backoff.
+    pub async fn resume(&self) -> std::result::Result<(), String> {
+        let cmd_tx = {
+            let inner_guard = self.inner.read().await;
+            let inner = inner_guard
+                .as_ref()
+                .ok_or_else(|| "LTP CLA not registered".to_string())?;
+            inner.cmd_tx.clone()
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(DriverCommand::Resume { reply_tx })
+            .await
+            .map_err(|_| "LTP driver closed".to_string())?;
+        let _ = reply_rx.await;
+        Ok(())
+    }
+
     /// Unregisters this CLA from the BPA and shuts down the background driver.
     pub async fn unregister(&self) {
         let inner = {
@@ -312,6 +358,8 @@ impl Cla for LtpCla {
             addr_tx,
             tasks.clone(),
             telemetry_tx,
+            self.initial_paused
+                .load(std::sync::atomic::Ordering::Acquire),
         );
         let local_addr = match addr_rx.await {
             Ok(Ok(addr)) => addr,

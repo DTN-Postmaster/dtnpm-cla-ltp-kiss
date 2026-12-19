@@ -72,6 +72,10 @@ pub enum DriverCommand {
     },
     /// Abort active TX sessions immediately.
     AbortActiveSessions { reply_tx: oneshot::Sender<()> },
+    /// Pause the driver (`PAUSED_BY_USER`): abort active sessions, reject inbound/outbound, reset backoff.
+    Pause { reply_tx: oneshot::Sender<()> },
+    /// Resume the driver from `PAUSED_BY_USER`.
+    Resume { reply_tx: oneshot::Sender<()> },
     /// Gracefully shutdown the driver task.
     Shutdown,
 }
@@ -250,6 +254,7 @@ pub struct Driver {
     pending_transfers: HashMap<SessionId, Id>,
     green_reassemblies: HashMap<SessionId, GreenReassembly>,
     total_green_bytes: usize,
+    paused: bool,
 }
 
 /// Minimum frame length required by standard packet radio TNCs (e.g. Direwolf).
@@ -418,6 +423,7 @@ impl Driver {
         addr_tx: oneshot::Sender<std::io::Result<SocketAddr>>,
         tasks: Arc<TaskPool>,
         telemetry_tx: watch::Sender<LtpDriverSnapshot>,
+        initial_paused: bool,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let start_time = Instant::now();
@@ -468,6 +474,7 @@ impl Driver {
                 pending_transfers: HashMap::new(),
                 green_reassemblies: HashMap::new(),
                 total_green_bytes: 0,
+                paused: initial_paused,
             };
 
             if let Err(err) = driver.run(addr_tx).await {
@@ -554,21 +561,47 @@ impl Driver {
         bind_addr: SocketAddr,
         addr_tx: oneshot::Sender<std::io::Result<SocketAddr>>,
     ) -> Result<()> {
+        let mut addr_sender = Some(addr_tx);
+        let cancel = self.tasks.cancel_token().clone();
+        while self.paused {
+            if let Some(tx) = addr_sender.take() {
+                let _ = tx.send(Ok(bind_addr));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    debug!("LTP UDP driver cancelled while paused");
+                    return Ok(());
+                }
+                cmd = self.cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { return Ok(()); };
+                    if !self.handle_command(cmd).await? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let socket = match UdpSocket::bind(bind_addr).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
-                let _ = addr_tx.send(Err(e));
+                if let Some(tx) = addr_sender.take() {
+                    let _ = tx.send(Err(e));
+                }
                 return Ok(());
             }
         };
         let local_addr = match socket.local_addr() {
             Ok(a) => a,
             Err(e) => {
-                let _ = addr_tx.send(Err(e));
+                if let Some(tx) = addr_sender.take() {
+                    let _ = tx.send(Err(e));
+                }
                 return Ok(());
             }
         };
-        let _ = addr_tx.send(Ok(local_addr));
+        if let Some(tx) = addr_sender.take() {
+            let _ = tx.send(Ok(local_addr));
+        }
         {
             let mut st = self.telemetry_tx.borrow().clone();
             st.transport_connected = true;
@@ -579,7 +612,6 @@ impl Driver {
         info!("LTP UDP transport listening on {local_addr}");
 
         let mut rx_buf = vec![0u8; 65536];
-        let cancel = self.tasks.cancel_token().clone();
 
         loop {
             let now = self.now_micros();
@@ -615,6 +647,11 @@ impl Driver {
                             continue;
                         }
                     };
+
+                    if self.paused {
+                        trace!("LTP driver paused; dropping inbound UDP datagram from {peer_addr}");
+                        continue;
+                    }
 
                     if len == 4 && rx_buf[..4] == [0, 0, 0, 0] {
                         // RFC 7122 §3.3 & §3.4: 4-octet keep-alive packet MUST be discarded
@@ -724,8 +761,10 @@ impl Driver {
 
                 // 2. Timer expiration
                 _ = timer_future => {
-                    let now = self.now_micros();
-                    self.engine.handle_timer_tick(now);
+                    if !self.paused {
+                        let now = self.now_micros();
+                        self.engine.handle_timer_tick(now);
+                    }
                 }
 
                 // 3. Command from CLA
@@ -740,7 +779,9 @@ impl Driver {
             }
 
             // Drain outputs and notices after any event
-            self.drain_outputs_udp(&socket).await?;
+            if !self.paused {
+                self.drain_outputs_udp(&socket).await?;
+            }
             self.drain_notices().await?;
         }
 
@@ -762,12 +803,34 @@ impl Driver {
         // Signal server address immediately so on_register does not block
         let _ = addr_tx.send(Ok(server_addr));
 
-        let mut current_delay = reconnect_initial_delay;
+        let mut backoff = dtnpm_core::backoff::ExponentialBackoff::new(
+            dtnpm_core::backoff::BackoffConfig::with_bounds(
+                reconnect_initial_delay,
+                reconnect_max_delay,
+                None,
+            ),
+        );
         let connect_timeout = Duration::from_secs(5);
         const MAX_KISS_ACCUMULATOR: usize = 2 * 1024 * 1024; // 2 MiB
         let cancel = self.tasks.cancel_token().clone();
 
         'reconnect_loop: loop {
+            while self.paused {
+                tokio::select! {
+                    _ = cancel.cancelled() => break 'reconnect_loop,
+                    cmd = self.cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break 'reconnect_loop;
+                        };
+                        if matches!(cmd, DriverCommand::Pause { .. } | DriverCommand::Resume { .. }) {
+                            backoff.reset();
+                        }
+                        if !self.handle_command(cmd).await? {
+                            break 'reconnect_loop;
+                        }
+                    }
+                }
+            }
             info!("connecting LTP CLA to KISS TCP server at {server_addr}");
             let connect_fut = async {
                 if let Some(baddr) = bind_addr {
@@ -789,7 +852,7 @@ impl Driver {
                 Ok(Ok(stream)) => {
                     info!("connected to KISS TCP server at {server_addr}");
                     // Reset backoff delay on successful connection
-                    current_delay = reconnect_initial_delay;
+                    backoff.reset();
                     {
                         let mut st = self.telemetry_tx.borrow().clone();
                         st.transport_connected = true;
@@ -1004,6 +1067,16 @@ impl Driver {
                                                 break 'reconnect_loop;
                                             }
                                         }
+                                        DriverCommand::Pause { reply_tx } => {
+                                            pacer.clear_pause();
+                                            if !self
+                                                .handle_command(DriverCommand::Pause { reply_tx })
+                                                .await?
+                                            {
+                                                break 'reconnect_loop;
+                                            }
+                                            break 'connected_loop "paused";
+                                        }
                                         other => {
                                             if !self.handle_command(other).await? {
                                                 break 'reconnect_loop;
@@ -1074,23 +1147,22 @@ impl Driver {
                     }
                 }
                 Ok(Err(e)) => {
-                    warn!(
-                        "Failed to connect to KISS TCP server at {server_addr}: {e}; retrying in {current_delay:?}"
-                    );
+                    warn!("Failed to connect to KISS TCP server at {server_addr}: {e}");
                 }
                 Err(_) => {
-                    warn!(
-                        "Connection to KISS TCP server at {server_addr} timed out; retrying in {current_delay:?}"
-                    );
+                    warn!("Connection to KISS TCP server at {server_addr} timed out");
                 }
             }
 
-            // Disconnected state: backoff sleep while still servicing commands and timers!
-            let backoff_deadline = tokio::time::sleep(current_delay);
-            tokio::pin!(backoff_deadline);
+            if self.paused {
+                backoff.reset();
+                continue 'reconnect_loop;
+            }
 
-            // Compute next delay for exponential backoff (multiplier 2x, saturating, capped at reconnect_max_delay)
-            current_delay = current_delay.saturating_mul(2).min(reconnect_max_delay);
+            // Disconnected state: backoff sleep while still servicing commands and timers!
+            let next_delay = backoff.next_delay().unwrap_or(reconnect_max_delay);
+            let backoff_deadline = tokio::time::sleep(next_delay);
+            tokio::pin!(backoff_deadline);
 
             loop {
                 let now = self.now_micros();
@@ -1129,8 +1201,14 @@ impl Driver {
                         let Some(cmd) = cmd else {
                             break 'reconnect_loop;
                         };
+                        if matches!(cmd, DriverCommand::Pause { .. } | DriverCommand::Resume { .. }) {
+                            backoff.reset();
+                        }
                         if !self.handle_command(cmd).await? {
                             break 'reconnect_loop;
+                        }
+                        if self.paused {
+                            continue 'reconnect_loop;
                         }
                     }
                 }
@@ -1149,6 +1227,10 @@ impl Driver {
                 red_len,
                 reply_tx,
             } => {
+                if self.paused {
+                    let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
+                    return Ok(true);
+                }
                 if !self.engine_to_addr.contains_key(&destination_engine) {
                     let _ = reply_tx.send(Ok(ForwardBundleResult::NoNeighbour));
                     return Ok(true);
@@ -1229,6 +1311,32 @@ impl Driver {
                 let _ = reply_tx.send(());
                 Ok(true)
             }
+            DriverCommand::Pause { reply_tx } => {
+                self.paused = true;
+                self.engine.abort_all_sessions();
+                for (_, bundle_id) in self.pending_transfers.drain() {
+                    let _ = self
+                        .sink
+                        .transfer_outcome(&bundle_id, TransferOutcome::Failed)
+                        .await;
+                }
+                {
+                    let mut st = self.telemetry_tx.borrow().clone();
+                    st.ptt_tx = false;
+                    st.active_tx_sessions = 0;
+                    st.active_rx_sessions = 0;
+                    st.turnaround = None;
+                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                    let _ = self.telemetry_tx.send(st);
+                }
+                let _ = reply_tx.send(());
+                Ok(true)
+            }
+            DriverCommand::Resume { reply_tx } => {
+                self.paused = false;
+                let _ = reply_tx.send(());
+                Ok(true)
+            }
             DriverCommand::Shutdown => {
                 for (_, bundle_id) in self.pending_transfers.drain() {
                     let _ = self
@@ -1264,6 +1372,10 @@ impl Driver {
                     data,
                     eob: _,
                 } => {
+                    if self.paused {
+                        debug!("LTP driver paused/disabled; dropping inbound red segment");
+                        continue;
+                    }
                     if client_service != 1 {
                         warn!(
                             "ignoring received red-part for unsupported client service {client_service}"
@@ -1326,6 +1438,10 @@ impl Driver {
                     data,
                     eob,
                 } => {
+                    if self.paused {
+                        debug!("LTP driver paused/disabled; dropping inbound green segment");
+                        continue;
+                    }
                     let sink = self.sink.clone();
                     let peer_node = self.engine_to_node.get(&source).cloned();
                     let peer_addr = engine_id_to_cla_address(source);
@@ -1655,5 +1771,88 @@ mod tests {
         let mut s3 = GreenReassembly::new(EngineId(4), now);
         assert!(s3.insert(0, b"X", now, &mut total_bytes).is_err());
         assert_eq!(total_bytes, MAX_TOTAL_GREEN_BYTES);
+    }
+
+    #[tokio::test]
+    async fn test_ltp_paused_driver_rejects_forward() {
+        struct NoopSink;
+        #[hardy_bpa::async_trait]
+        impl Sink for NoopSink {
+            async fn unregister(&self) {}
+            async fn dispatch(
+                &self,
+                _peer_node: Option<&NodeId>,
+                _peer_addr: Option<&hardy_bpa::cla::ClaAddress>,
+                _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
+            ) -> hardy_bpa::cla::Result<Acceptance> {
+                Ok(Acceptance::Accepted)
+            }
+            async fn add_peer(
+                &self,
+                _cla_addr: hardy_bpa::cla::ClaAddress,
+                _node_ids: &[NodeId],
+            ) -> hardy_bpa::cla::Result<bool> {
+                Ok(true)
+            }
+            async fn remove_peer(
+                &self,
+                _cla_addr: &hardy_bpa::cla::ClaAddress,
+            ) -> hardy_bpa::cla::Result<bool> {
+                Ok(true)
+            }
+            async fn transfer_outcome(
+                &self,
+                _bundle_id: &Id,
+                _outcome: hardy_bpa::cla::TransferOutcome,
+            ) -> hardy_bpa::cla::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (tel_tx, _) = watch::channel(LtpDriverSnapshot::default());
+        let cfg = Config::default();
+        let mut driver = Driver {
+            config: cfg,
+            allow_unauthenticated_udp: false,
+            engine: Engine::new(EngineConfig::default()),
+            sink: Arc::new(NoopSink),
+            tasks: Arc::new(TaskPool::new()),
+            cmd_rx,
+            abort_notify: Arc::new(tokio::sync::Notify::new()),
+            telemetry_tx: tel_tx,
+            start_time: Instant::now(),
+            static_peers: HashMap::new(),
+            allow_ip_migration_peers: HashSet::new(),
+            dynamic_peers: VecDeque::new(),
+            engine_to_addr: HashMap::new(),
+            addr_to_engine: HashMap::new(),
+            engine_to_node: HashMap::new(),
+            pending_transfers: HashMap::new(),
+            green_reassemblies: HashMap::new(),
+            total_green_bytes: 0,
+            paused: true,
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let id = Id {
+            source: "dtn://stata/app".parse().unwrap(),
+            timestamp: hardy_bpv7::creation_timestamp::CreationTimestamp::now(),
+            fragment_info: None,
+        };
+        let keep_going = driver
+            .handle_command(DriverCommand::Forward {
+                bundle_id: id,
+                destination_engine: EngineId(2),
+                data: Bytes::from_static(b"bundle"),
+                red_len: 6,
+                reply_tx,
+            })
+            .await
+            .unwrap();
+        assert!(keep_going);
+        assert!(matches!(
+            reply_rx.await.unwrap(),
+            Ok(ForwardBundleResult::NoNeighbour)
+        ));
     }
 }

@@ -3058,3 +3058,137 @@ async fn test_unregister_peer_clears_tcp_mapping_too() {
 
     cla.unregister().await;
 }
+
+#[tokio::test]
+async fn test_udp_pause_drops_inbound_stops_tx_and_resume_restores() {
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+
+    let (disp_tx, mut disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(peer_addr),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+    let local_addr = cla.local_addr().await.unwrap();
+
+    // Pause an already-bound UDP LtpCla
+    cla.pause().await.unwrap();
+
+    // 1. Inbound segment while paused must be dropped
+    let inbound_paused = LtpSegment {
+        session: SessionId {
+            originator: EngineId(2),
+            number: 1,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"PAUSED-IN",
+        }),
+    };
+    peer_sock
+        .send_to(&inbound_paused.encode_to_vec(), local_addr)
+        .await
+        .unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), disp_rx.recv())
+            .await
+            .is_err(),
+        "paused UDP LtpCla must drop inbound segments"
+    );
+
+    // 2. Outbound forward while paused must be rejected and emit no datagrams
+    let bundle_id_paused = create_test_bundle_id("paused-tx");
+    let mut stream_paused = Bytes::from_static(b"PAUSED-OUT");
+    let res_paused = cla
+        .forward(
+            None,
+            &engine_id_to_cla_address(EngineId(2)),
+            &bundle_id_paused,
+            10,
+            &mut stream_paused,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(res_paused, ForwardBundleResult::NoNeighbour));
+
+    let mut rx_buf = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), peer_sock.recv_from(&mut rx_buf))
+            .await
+            .is_err(),
+        "paused UDP LtpCla must not transmit datagrams"
+    );
+
+    // 3. Resume restores both inbound and outbound
+    cla.resume().await.unwrap();
+
+    let inbound_resumed = LtpSegment {
+        session: SessionId {
+            originator: EngineId(2),
+            number: 2,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"RESUMED-IN",
+        }),
+    };
+    peer_sock
+        .send_to(&inbound_resumed.encode_to_vec(), local_addr)
+        .await
+        .unwrap();
+
+    let (_peer_node, _peer_cla_addr, payload) =
+        tokio::time::timeout(Duration::from_secs(2), disp_rx.recv())
+            .await
+            .expect("timeout waiting for resumed inbound dispatch")
+            .expect("dispatch channel closed");
+    assert_eq!(payload.as_ref(), b"RESUMED-IN");
+
+    let bundle_id_resumed = create_test_bundle_id("resumed-tx");
+    let mut stream_resumed = Bytes::from_static(b"RESUMED-OUT");
+    let res_resumed = cla
+        .forward(
+            None,
+            &engine_id_to_cla_address(EngineId(2)),
+            &bundle_id_resumed,
+            11,
+            &mut stream_resumed,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(res_resumed, ForwardBundleResult::Accepted));
+
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut rx_buf))
+        .await
+        .expect("timeout waiting for resumed outbound datagram")
+        .expect("recv_from failed");
+    assert!(len > 0);
+
+    cla.unregister().await;
+}
