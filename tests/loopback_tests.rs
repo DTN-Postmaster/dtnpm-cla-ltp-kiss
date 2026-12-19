@@ -26,8 +26,10 @@ use hardy_bpa::cla::{
 use hardy_bpa::stream::Receiver;
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
+use hardy_ltp::kiss::{Command as KissCommand, decode_frame, encode_frame};
 use hardy_ltp::segment::{
-    Checkpoint, DataSegKind, DataSegment, Segment as LtpSegment, SegmentBody,
+    Checkpoint, DataSegKind, DataSegment, ReceptionClaim, ReportSegment, Segment as LtpSegment,
+    SegmentBody,
 };
 use hardy_ltp::types::{CancelReason, SessionId};
 
@@ -3191,4 +3193,257 @@ async fn test_udp_pause_drops_inbound_stops_tx_and_resume_restores() {
     assert!(len > 0);
 
     cla.unregister().await;
+}
+
+/// Verifies ADR 0015 §2 end-to-end over KISS TCP: in `WaitForReport` half-duplex mode,
+/// unrelated-session and malformed Report Segments must NOT unpause TX, whereas a matching
+/// valid Report Segment unpauses TX immediately (well before `turnaround_timeout`).
+#[tokio::test]
+async fn test_kiss_tcp_half_duplex_wait_for_report_matches_session_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+
+    let (disp_tx, _disp_rx) = mpsc::channel(16);
+    let (outc_tx, mut outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let node_id_2: NodeId = "dtn://node-2/".parse()?;
+    let turnaround_timeout = Duration::from_secs(2);
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp(server_addr, 0)
+            .with_half_duplex(TurnaroundMode::WaitForReport, turnaround_timeout),
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_secs(5),
+        ack_margin: Duration::from_secs(1),
+        checkpoint_rtx_limit: 5,
+        report_rtx_limit: 5,
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(server_addr),
+            node_id: Some(node_id_2),
+            ..Default::default()
+        }],
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+
+    let (mut server_stream, _) =
+        tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+
+    // Queue two red bundles back-to-back: bundle 1 emits a checkpoint and pauses TX,
+    // holding bundle 2 back until the matching Report Segment arrives.
+    let bundle_id_1 = create_test_bundle_id("hd-session-1");
+    let mut stream_1 = Bytes::from_static(b"BUNDLE-1");
+    let res_1 = cla
+        .forward(
+            None,
+            &ClaAddress::Tcp(server_addr),
+            &bundle_id_1,
+            8,
+            &mut stream_1,
+        )
+        .await?;
+    assert!(matches!(res_1, ForwardBundleResult::Accepted));
+
+    // Read the first KISS frame (checkpoint for bundle 1) from the driver
+    let mut rx_accum = Vec::new();
+    let mut buf = [0u8; 2048];
+    let (cp_session, cp_serial) = loop {
+        let n =
+            tokio::time::timeout(Duration::from_secs(2), server_stream.read(&mut buf)).await??;
+        assert!(n > 0, "unexpected EOF waiting for checkpoint");
+        rx_accum.extend_from_slice(&buf[..n]);
+        if let Some((frame, consumed)) = decode_frame(&rx_accum)? {
+            rx_accum.drain(..consumed);
+            let (seg, seg_consumed) = LtpSegment::parse(&frame.payload)?;
+            assert_eq!(seg_consumed, frame.payload.len());
+            let SegmentBody::Data(ds) = seg.body else {
+                return Err("expected data checkpoint segment".into());
+            };
+            let Some(cp) = ds.kind.checkpoint() else {
+                return Err("expected checkpoint data segment".into());
+            };
+            break (seg.session, cp.serial);
+        }
+    };
+    let cp_received_at = tokio::time::Instant::now();
+
+    // Enqueue bundle 2 while the driver is paused waiting for cp_session's RS
+    let bundle_id_2 = create_test_bundle_id("hd-session-2");
+    let mut stream_2 = Bytes::from_static(b"BUNDLE-2");
+    let res_2 = cla
+        .forward(
+            None,
+            &ClaAddress::Tcp(server_addr),
+            &bundle_id_2,
+            8,
+            &mut stream_2,
+        )
+        .await?;
+    assert!(matches!(res_2, ForwardBundleResult::Accepted));
+
+    let send_kiss_data = |payload: &[u8]| {
+        let mut framed = Vec::new();
+        encode_frame(0, KissCommand::Data, payload, &mut framed);
+        framed
+    };
+
+    let make_rs_bytes = |session: SessionId, checkpoint_serial: u64| {
+        LtpSegment {
+            session,
+            header_ext: Vec::new(),
+            trailer_ext: Vec::new(),
+            body: SegmentBody::Report(ReportSegment {
+                report_serial: NonZeroU64::MIN,
+                checkpoint_serial,
+                upper_bound: 8,
+                lower_bound: 0,
+                claims: vec![ReceptionClaim {
+                    offset: 0,
+                    length: 8,
+                }],
+            }),
+        }
+        .encode_to_vec()
+    };
+
+    // 1. Valid RS for same originator, different session number -> MUST NOT unpause
+    let wrong_num_rs = make_rs_bytes(
+        SessionId {
+            originator: cp_session.originator,
+            number: cp_session.number.saturating_add(99),
+        },
+        cp_serial.get(),
+    );
+    server_stream
+        .write_all(&send_kiss_data(&wrong_num_rs))
+        .await?;
+
+    // 2. Valid RS for different originator engine -> MUST NOT unpause
+    let wrong_orig_rs = make_rs_bytes(
+        SessionId {
+            originator: EngineId(99),
+            number: cp_session.number,
+        },
+        cp_serial.get(),
+    );
+    server_stream
+        .write_all(&send_kiss_data(&wrong_orig_rs))
+        .await?;
+
+    // 3. Truncated/malformed RS carrying matching session header -> MUST NOT unpause
+    let matching_rs = make_rs_bytes(cp_session, cp_serial.get());
+    let truncated_rs = &matching_rs[..matching_rs.len().saturating_sub(1)];
+    assert_eq!(LtpSegment::peek_session(truncated_rs), Ok(cp_session));
+    assert!(LtpSegment::parse(truncated_rs).is_err());
+    server_stream
+        .write_all(&send_kiss_data(truncated_rs))
+        .await?;
+    server_stream.flush().await?;
+
+    // Verify TX remains paused (no ReportAck or Bundle 2 emitted)
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), server_stream.read(&mut buf))
+            .await
+            .is_err(),
+        "unrelated or malformed Report Segments must not unpause HalfDuplexPacer"
+    );
+
+    // 4. Send the real matching Report Segment for session 1 -> TX must unpause immediately,
+    //    transmit Bundle 2's checkpoint, and re-enter checkpoint pause awaiting session 2.
+    server_stream
+        .write_all(&send_kiss_data(&matching_rs))
+        .await?;
+    server_stream.flush().await?;
+
+    let (cp2_session, cp2_serial) = 'found: loop {
+        while let Some((frame, consumed)) = decode_frame(&rx_accum)? {
+            rx_accum.drain(..consumed);
+            let (seg, seg_consumed) = LtpSegment::parse(&frame.payload)?;
+            assert_eq!(seg_consumed, frame.payload.len());
+            if let SegmentBody::Data(ds) = seg.body
+                && ds.data == b"BUNDLE-2"
+                && let Some(cp) = ds.kind.checkpoint()
+            {
+                assert_ne!(seg.session, cp_session);
+                break 'found (seg.session, cp.serial);
+            }
+        }
+        let n = tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf))
+            .await??;
+        assert!(n > 0, "unexpected EOF waiting for Bundle 2 checkpoint");
+        rx_accum.extend_from_slice(&buf[..n]);
+    };
+
+    assert!(
+        cp_received_at.elapsed() < turnaround_timeout,
+        "matching RS must unpause TX before turnaround_timeout ({turnaround_timeout:?})"
+    );
+    assert!(
+        rx_accum.is_empty(),
+        "unexpected extra frame transmitted behind Bundle 2 checkpoint while paused"
+    );
+
+    let (done_id_1, outcome_1) = tokio::time::timeout(Duration::from_secs(2), outc_rx.recv())
+        .await?
+        .ok_or("outcome channel closed")?;
+    assert_eq!(done_id_1, bundle_id_1);
+    assert_eq!(outcome_1, TransferOutcome::Completed);
+
+    // 5. While now paused awaiting session 2 (with session 1's ReportAck queued behind it),
+    //    re-sending session 1's RS MUST NOT unpause TX.
+    server_stream
+        .write_all(&send_kiss_data(&matching_rs))
+        .await?;
+    server_stream.flush().await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), server_stream.read(&mut buf))
+            .await
+            .is_err(),
+        "stale previous-session RS must not unpause TX after re-entering checkpoint pause"
+    );
+
+    // 6. Send the matching RS for session 2 -> TX unpauses immediately and flushes queued ReportAck.
+    let matching_rs_2 = make_rs_bytes(cp2_session, cp2_serial.get());
+    server_stream
+        .write_all(&send_kiss_data(&matching_rs_2))
+        .await?;
+    server_stream.flush().await?;
+
+    let mut saw_report_ack_1 = false;
+    let mut saw_report_ack_2 = false;
+    while !(saw_report_ack_1 && saw_report_ack_2) {
+        while let Some((frame, consumed)) = decode_frame(&rx_accum)? {
+            rx_accum.drain(..consumed);
+            let (seg, seg_consumed) = LtpSegment::parse(&frame.payload)?;
+            assert_eq!(seg_consumed, frame.payload.len());
+            if let SegmentBody::ReportAck { .. } = seg.body {
+                if seg.session == cp_session {
+                    saw_report_ack_1 = true;
+                } else if seg.session == cp2_session {
+                    saw_report_ack_2 = true;
+                }
+            }
+        }
+        if !(saw_report_ack_1 && saw_report_ack_2) {
+            let n = tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf))
+                .await??;
+            assert!(n > 0, "unexpected EOF waiting for ReportAcks");
+            rx_accum.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    let (done_id_2, outcome_2) = tokio::time::timeout(Duration::from_secs(2), outc_rx.recv())
+        .await?
+        .ok_or("outcome channel closed")?;
+    assert_eq!(done_id_2, bundle_id_2);
+    assert_eq!(outcome_2, TransferOutcome::Completed);
+
+    cla.unregister().await;
+    Ok(())
 }

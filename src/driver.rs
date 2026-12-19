@@ -297,19 +297,11 @@ pub(crate) struct KissPacingConfig {
 }
 
 fn is_checkpoint_segment(bytes: &[u8]) -> bool {
-    if let Some(&first) = bytes.first() {
-        matches!(first & 0x0F, 1..=3)
-    } else {
-        false
-    }
+    bytes.first().is_some_and(|&first| matches!(first, 1..=3))
 }
 
 fn is_report_segment(bytes: &[u8]) -> bool {
-    if let Some(&first) = bytes.first() {
-        (first & 0x0F) == 8
-    } else {
-        false
-    }
+    bytes.first().is_some_and(|&first| first == 8)
 }
 
 struct HalfDuplexPacer {
@@ -318,6 +310,7 @@ struct HalfDuplexPacer {
     turnaround_timeout: Duration,
     dwell_time: Duration,
     pause_deadline: Option<tokio::time::Instant>,
+    awaiting_session: Option<SessionId>,
 }
 
 impl HalfDuplexPacer {
@@ -328,21 +321,15 @@ impl HalfDuplexPacer {
             turnaround_timeout: config.turnaround_timeout,
             dwell_time: config.dwell_time,
             pause_deadline: None,
+            awaiting_session: None,
         }
     }
 
     fn is_paused(&self, now: tokio::time::Instant) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if let Some(dl) = self.pause_deadline {
-            now < dl
-        } else {
-            false
-        }
+        self.enabled && self.pause_deadline.is_some_and(|dl| now < dl)
     }
 
-    fn on_checkpoint_sent(&mut self) {
+    fn on_checkpoint_sent(&mut self, session: Option<SessionId>) {
         if !self.enabled {
             return;
         }
@@ -351,23 +338,34 @@ impl HalfDuplexPacer {
             crate::config::TurnaroundMode::FixedDwell => self.dwell_time,
         };
         self.pause_deadline = Some(tokio::time::Instant::now() + duration);
+        self.awaiting_session = match self.mode {
+            crate::config::TurnaroundMode::WaitForReport => session,
+            crate::config::TurnaroundMode::FixedDwell => None,
+        };
         debug!(
-            "Half-duplex: Checkpoint emitted, pausing transmission queue for {:?}",
-            duration
+            "Half-duplex: Checkpoint emitted (session={session:?}), pausing transmission queue for {duration:?}"
         );
     }
 
-    fn on_report_received(&mut self) {
-        if !self.enabled {
+    fn on_report_received(&mut self, session: Option<SessionId>) {
+        if !self.enabled
+            || self.mode != crate::config::TurnaroundMode::WaitForReport
+            || self.pause_deadline.is_none()
+        {
             return;
         }
-        if self.mode == crate::config::TurnaroundMode::WaitForReport
-            && self.pause_deadline.is_some()
-        {
-            debug!(
-                "Half-duplex: Report Segment received, unpausing transmission queue immediately"
-            );
-            self.pause_deadline = None;
+        match (self.awaiting_session, session) {
+            (Some(expected), Some(received)) if expected == received => {
+                debug!(
+                    "Half-duplex: Report Segment received for awaiting session {received}, unpausing transmission queue immediately"
+                );
+                self.clear_pause();
+            }
+            (expected, received) => {
+                debug!(
+                    "Half-duplex: ignoring Report Segment for session {received:?} (awaiting {expected:?}); keeping transmission queue paused"
+                );
+            }
         }
     }
 
@@ -381,6 +379,7 @@ impl HalfDuplexPacer {
 
     fn clear_pause(&mut self) {
         self.pause_deadline = None;
+        self.awaiting_session = None;
     }
 
     fn turnaround_dto(&self) -> Option<dtnpm_core::cla_supervisor::LtpTurnaroundDto> {
@@ -901,7 +900,7 @@ impl Driver {
                             }
 
                             if is_cp {
-                                pacer.on_checkpoint_sent();
+                                pacer.on_checkpoint_sent(Segment::peek_session(&bytes).ok());
                                 break;
                             }
                         }
@@ -940,7 +939,7 @@ impl Driver {
                                 }
                                 _ = pacer_future => {
                                     debug!("Half-duplex: pacer turnaround deadline elapsed, unpausing");
-                                    pacer.pause_deadline = None;
+                                    pacer.clear_pause();
                                 }
                                 read_res = reader.read(&mut raw_rx_buf) => {
                                     match read_res {
@@ -973,12 +972,14 @@ impl Driver {
                                                             continue;
                                                         }
                                                         if frame.command == Command::Data {
-                                                            if is_report_segment(&frame.payload) {
-                                                                pacer.on_report_received();
-                                                            }
+                                                            let peeked_session =
+                                                                Segment::peek_session(&frame.payload)
+                                                                    .ok();
                                                             let now = self.now_micros();
                                                             // Dynamic peer identification on KISS frames (supports shared TNC / multi-station)
-                                                            let peer_engine = if let Ok(session) = Segment::peek_session(&frame.payload) {
+                                                            let peer_engine = if let Some(session) =
+                                                                peeked_session
+                                                            {
                                                                 if session.originator != self.config.engine_id {
                                                                     session.originator
                                                                 } else if let Some(peer) = self.engine.peer_for_session(&session) {
@@ -989,7 +990,21 @@ impl Driver {
                                                             } else {
                                                                 self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
                                                             };
-                                                            let _ = self.engine.handle_incoming_segment(peer_engine, &frame.payload, now);
+                                                            let parsed_ok = self
+                                                                .engine
+                                                                .handle_incoming_segment(
+                                                                    peer_engine,
+                                                                    &frame.payload,
+                                                                    now,
+                                                                )
+                                                                .is_ok();
+                                                            if parsed_ok
+                                                                && is_report_segment(&frame.payload)
+                                                            {
+                                                                pacer.on_report_received(
+                                                                    peeked_session,
+                                                                );
+                                                            }
                                                             let mut st = self.telemetry_tx.borrow().clone();
                                                             st.transport_connected = true;
                                                             st.rx_frames = st.rx_frames.saturating_add(1);
@@ -1111,7 +1126,8 @@ impl Driver {
                                     }
 
                                     if is_cp {
-                                        pacer.on_checkpoint_sent();
+                                        pacer
+                                            .on_checkpoint_sent(Segment::peek_session(&bytes).ok());
                                     }
                                     {
                                         let mut st = self.telemetry_tx.borrow().clone();
@@ -1595,6 +1611,9 @@ mod tests {
         assert!(is_report_segment(&[0x08, 0x11, 0x22]));
         // Report Ack (9)
         assert!(!is_report_segment(&[0x09, 0x11, 0x22]));
+        // Invalid non-zero LTP version nibble (RFC 5326 §3.1.1)
+        assert!(!is_checkpoint_segment(&[0x11, 0x11, 0x22]));
+        assert!(!is_report_segment(&[0x18, 0x11, 0x22]));
         // Empty buffer
         assert!(!is_checkpoint_segment(&[]));
         assert!(!is_report_segment(&[]));
@@ -1622,48 +1641,182 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_half_duplex_pacer_wait_for_report() {
-        let cfg = KissPacingConfig {
+    fn test_pacer_config(
+        turnaround_mode: TurnaroundMode,
+        turnaround_timeout: Duration,
+        dwell_time: Duration,
+    ) -> KissPacingConfig {
+        KissPacingConfig {
             min_frame_len: 0,
             rate_limit_bytes_per_sec: None,
             burst_capacity_bytes: 512,
             half_duplex: true,
-            turnaround_mode: TurnaroundMode::WaitForReport,
-            turnaround_timeout: Duration::from_millis(300),
-            dwell_time: Duration::from_millis(100),
-        };
+            turnaround_mode,
+            turnaround_timeout,
+            dwell_time,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_half_duplex_pacer_wait_for_report() {
+        let cfg = test_pacer_config(
+            TurnaroundMode::WaitForReport,
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+        );
         let mut pacer = HalfDuplexPacer::new(&cfg);
+        let session = SessionId {
+            originator: EngineId(1),
+            number: 42,
+        };
 
         let now = tokio::time::Instant::now();
         assert!(!pacer.is_paused(now));
 
-        // Checkpoint emitted -> paused
-        pacer.on_checkpoint_sent();
+        // Checkpoint emitted -> paused awaiting `session`
+        pacer.on_checkpoint_sent(Some(session));
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+        assert_eq!(pacer.awaiting_session, Some(session));
+
+        // Matching Report Segment received -> unpaused immediately
+        pacer.on_report_received(Some(session));
+        assert!(!pacer.is_paused(tokio::time::Instant::now()));
+        assert!(pacer.next_deadline().is_none());
+        assert_eq!(pacer.awaiting_session, None);
+    }
+
+    #[tokio::test]
+    async fn test_half_duplex_pacer_ignores_unrelated_and_unparseable_reports() {
+        use core::num::NonZeroU64;
+        use hardy_ltp::segment::{
+            Checkpoint, DataSegKind, DataSegment, ReportSegment, SegmentBody,
+        };
+
+        let cfg = test_pacer_config(
+            TurnaroundMode::WaitForReport,
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+        );
+        let mut pacer = HalfDuplexPacer::new(&cfg);
+
+        let awaited = SessionId {
+            originator: EngineId(1),
+            number: 10,
+        };
+        let other_number = SessionId {
+            originator: EngineId(1),
+            number: 11,
+        };
+        let other_originator = SessionId {
+            originator: EngineId(2),
+            number: 10,
+        };
+
+        // Encode real wire segments to validate peek_session + segment type helpers end-to-end
+        let cp_wire = Segment {
+            session: awaited,
+            header_ext: Vec::new(),
+            trailer_ext: Vec::new(),
+            body: SegmentBody::Data(DataSegment {
+                client_service: 1,
+                offset: 0,
+                kind: DataSegKind::RedCp(Checkpoint {
+                    serial: NonZeroU64::MIN,
+                    report_serial: 0,
+                }),
+                data: b"hello",
+            }),
+        }
+        .encode_to_vec();
+        assert!(is_checkpoint_segment(&cp_wire));
+        assert_eq!(Segment::peek_session(&cp_wire).ok(), Some(awaited));
+
+        let make_rs_wire = |session: SessionId| {
+            Segment {
+                session,
+                header_ext: Vec::new(),
+                trailer_ext: Vec::new(),
+                body: SegmentBody::Report(ReportSegment {
+                    report_serial: NonZeroU64::MIN,
+                    checkpoint_serial: 1,
+                    upper_bound: 5,
+                    lower_bound: 0,
+                    claims: Vec::new(),
+                }),
+            }
+            .encode_to_vec()
+        };
+
+        let rs_other_number = make_rs_wire(other_number);
+        let rs_other_originator = make_rs_wire(other_originator);
+        let rs_matching = make_rs_wire(awaited);
+        assert!(is_report_segment(&rs_other_number));
+        assert!(is_report_segment(&rs_other_originator));
+        assert!(is_report_segment(&rs_matching));
+
+        // Emit checkpoint -> pacer pauses for `awaited`
+        pacer.on_checkpoint_sent(Segment::peek_session(&cp_wire).ok());
         assert!(pacer.is_paused(tokio::time::Instant::now()));
 
-        // Report Segment received -> unpaused immediately
-        pacer.on_report_received();
-        assert!(!pacer.is_paused(tokio::time::Instant::now()));
+        // RS for different session number -> MUST stay paused
+        pacer.on_report_received(Segment::peek_session(&rs_other_number).ok());
+        assert!(
+            pacer.is_paused(tokio::time::Instant::now()),
+            "RS with different session number must not unpause pacer"
+        );
+
+        // RS for different originator engine -> MUST stay paused
+        pacer.on_report_received(Segment::peek_session(&rs_other_originator).ok());
+        assert!(
+            pacer.is_paused(tokio::time::Instant::now()),
+            "RS with different originator engine must not unpause pacer"
+        );
+
+        // Unparseable / truncated RS header -> MUST stay paused
+        let malformed_rs = [0x08u8];
+        assert!(is_report_segment(&malformed_rs));
+        assert!(Segment::peek_session(&malformed_rs).is_err());
+        pacer.on_report_received(Segment::peek_session(&malformed_rs).ok());
+        assert!(
+            pacer.is_paused(tokio::time::Instant::now()),
+            "Unparseable RS must not unpause pacer"
+        );
+
+        // Matching RS arrives -> unpauses immediately
+        pacer.on_report_received(Segment::peek_session(&rs_matching).ok());
+        assert!(
+            !pacer.is_paused(tokio::time::Instant::now()),
+            "Matching session RS must unpause pacer immediately"
+        );
+        assert!(pacer.next_deadline().is_none());
+        assert_eq!(pacer.awaiting_session, None);
     }
 
     #[tokio::test]
     async fn test_half_duplex_pacer_turnaround_timeout() {
-        let cfg = KissPacingConfig {
-            min_frame_len: 0,
-            rate_limit_bytes_per_sec: None,
-            burst_capacity_bytes: 512,
-            half_duplex: true,
-            turnaround_mode: TurnaroundMode::WaitForReport,
-            turnaround_timeout: Duration::from_millis(50),
-            dwell_time: Duration::from_millis(100),
-        };
+        let cfg = test_pacer_config(
+            TurnaroundMode::WaitForReport,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
         let mut pacer = HalfDuplexPacer::new(&cfg);
+        let awaited = SessionId {
+            originator: EngineId(1),
+            number: 1,
+        };
+        let unrelated = SessionId {
+            originator: EngineId(1),
+            number: 2,
+        };
 
-        pacer.on_checkpoint_sent();
+        pacer.on_checkpoint_sent(Some(awaited));
         assert!(pacer.is_paused(tokio::time::Instant::now()));
 
-        // Wait past turnaround timeout
+        // Unrelated RS does not unpause early
+        pacer.on_report_received(Some(unrelated));
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+
+        // Wait past turnaround timeout -> fallback unpauses even though matching RS never arrived
         tokio::time::sleep(Duration::from_millis(70)).await;
         assert!(
             !pacer.is_paused(tokio::time::Instant::now()),
@@ -1672,23 +1825,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_half_duplex_pacer_fixed_dwell() {
-        let cfg = KissPacingConfig {
-            min_frame_len: 0,
-            rate_limit_bytes_per_sec: None,
-            burst_capacity_bytes: 512,
-            half_duplex: true,
-            turnaround_mode: TurnaroundMode::FixedDwell,
-            turnaround_timeout: Duration::from_millis(300),
-            dwell_time: Duration::from_millis(60),
-        };
+    async fn test_half_duplex_pacer_reenter_updates_awaiting_session() {
+        let cfg = test_pacer_config(
+            TurnaroundMode::WaitForReport,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
         let mut pacer = HalfDuplexPacer::new(&cfg);
+        let session_a = SessionId {
+            originator: EngineId(1),
+            number: 100,
+        };
+        let session_b = SessionId {
+            originator: EngineId(1),
+            number: 200,
+        };
 
-        pacer.on_checkpoint_sent();
+        // First checkpoint pause awaits session A
+        pacer.on_checkpoint_sent(Some(session_a));
+        assert_eq!(pacer.awaiting_session, Some(session_a));
         assert!(pacer.is_paused(tokio::time::Instant::now()));
 
-        // In FixedDwell mode, receiving an RS does NOT cancel the dwell pause
-        pacer.on_report_received();
+        // Re-entering checkpoint pause for session B overwrites previous awaiting session A
+        pacer.on_checkpoint_sent(Some(session_b));
+        assert_eq!(pacer.awaiting_session, Some(session_b));
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+
+        // Late RS for previous session A must NOT unpause session B's checkpoint wait
+        pacer.on_report_received(Some(session_a));
+        assert!(
+            pacer.is_paused(tokio::time::Instant::now()),
+            "Previous awaiting session RS must not unpause after re-entering for a new session"
+        );
+
+        // Matching RS for current session B DOES unpause
+        pacer.on_report_received(Some(session_b));
+        assert!(!pacer.is_paused(tokio::time::Instant::now()));
+        assert_eq!(pacer.awaiting_session, None);
+
+        // Re-entering with unparseable checkpoint session (None) clears previous session and
+        // never matches either an old session RS or a None RS; timeout fallback still unpauses.
+        pacer.on_checkpoint_sent(Some(session_a));
+        pacer.on_checkpoint_sent(None);
+        assert_eq!(pacer.awaiting_session, None);
+        pacer.on_report_received(Some(session_a));
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+        pacer.on_report_received(None);
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(
+            !pacer.is_paused(tokio::time::Instant::now()),
+            "Timeout fallback must still unpause when checkpoint session was None"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_half_duplex_pacer_clear_pause_resets_awaiting_session() {
+        let cfg = test_pacer_config(
+            TurnaroundMode::WaitForReport,
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+        );
+        let mut pacer = HalfDuplexPacer::new(&cfg);
+        let session = SessionId {
+            originator: EngineId(1),
+            number: 7,
+        };
+
+        pacer.on_checkpoint_sent(Some(session));
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+        assert_eq!(pacer.awaiting_session, Some(session));
+
+        pacer.clear_pause();
+        assert!(!pacer.is_paused(tokio::time::Instant::now()));
+        assert!(pacer.next_deadline().is_none());
+        assert_eq!(pacer.awaiting_session, None);
+    }
+
+    #[tokio::test]
+    async fn test_half_duplex_pacer_fixed_dwell() {
+        let cfg = test_pacer_config(
+            TurnaroundMode::FixedDwell,
+            Duration::from_millis(300),
+            Duration::from_millis(60),
+        );
+        let mut pacer = HalfDuplexPacer::new(&cfg);
+        let session = SessionId {
+            originator: EngineId(1),
+            number: 1,
+        };
+
+        pacer.on_checkpoint_sent(Some(session));
+        assert!(pacer.is_paused(tokio::time::Instant::now()));
+        assert_eq!(pacer.awaiting_session, None);
+
+        // In FixedDwell mode, receiving even a matching RS does NOT cancel the dwell pause
+        pacer.on_report_received(Some(session));
         assert!(pacer.is_paused(tokio::time::Instant::now()));
 
         // Once dwell_time expires, pacer unpauses
