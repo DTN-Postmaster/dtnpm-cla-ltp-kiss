@@ -13,7 +13,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use dtnpm_core::pacing::LeakyBucket;
 use hardy_async::TaskPool;
-use hardy_bpa::cla::{Acceptance, ForwardBundleResult, Sink, TransferOutcome};
+use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, TransferOutcome};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 use hardy_ltp::engine::{Engine, EngineConfig, Notice};
@@ -81,6 +81,7 @@ pub enum DriverCommand {
 }
 
 const MAX_DYNAMIC_UDP_PEERS: usize = 256;
+const MAX_UDP_PEER_MAP_ENTRIES: usize = 1024;
 const MAX_GREEN_REASSEMBLIES: usize = 64;
 const MAX_GREEN_BUNDLE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB max green bundle
 const MAX_TOTAL_GREEN_BYTES: usize = 32 * 1024 * 1024; // 32 MiB global green buffer cap
@@ -509,6 +510,86 @@ impl Driver {
         self.total_green_bytes = self.total_green_bytes.saturating_sub(removed_bytes);
     }
 
+    /// Removes a dynamic UDP peer from local routing maps and returns its BPA `ClaAddress`
+    /// for route withdrawal. Static peers are never evicted.
+    fn evict_dynamic_peer(&mut self, evicted_id: EngineId) -> Option<ClaAddress> {
+        if self.static_peers.contains_key(&evicted_id) {
+            return None;
+        }
+        if let Some(old_addr) = self.engine_to_addr.remove(&evicted_id)
+            && self.addr_to_engine.get(&old_addr) == Some(&evicted_id)
+        {
+            self.addr_to_engine.remove(&old_addr);
+        }
+        Some(engine_id_to_cla_address(evicted_id))
+    }
+
+    /// Admits or refreshes a dynamic (non-static) UDP peer when unauthenticated UDP is enabled.
+    ///
+    /// Enforces both the global `engine_to_addr` table cap (sweeping only dynamic peers while
+    /// preserving static peers) and the FIFO dynamic-peer cap (`MAX_DYNAMIC_UDP_PEERS`),
+    /// withdrawing evicted peer routes from the BPA sink.
+    fn record_dynamic_udp_peer(&mut self, peer_engine: EngineId, peer_addr: SocketAddr) {
+        if self.static_peers.contains_key(&peer_engine) {
+            return;
+        }
+        let is_new_peer = !self.engine_to_addr.contains_key(&peer_engine);
+        let mut evicted_addrs = Vec::new();
+        if is_new_peer {
+            if self.engine_to_addr.len() >= MAX_UDP_PEER_MAP_ENTRIES {
+                while let Some(evicted_id) = self.dynamic_peers.pop_front() {
+                    if let Some(cla_addr) = self.evict_dynamic_peer(evicted_id) {
+                        evicted_addrs.push(cla_addr);
+                    }
+                }
+                let stray_dynamic: Vec<EngineId> = self
+                    .engine_to_addr
+                    .keys()
+                    .copied()
+                    .filter(|id| !self.static_peers.contains_key(id))
+                    .collect();
+                for evicted_id in stray_dynamic {
+                    if let Some(cla_addr) = self.evict_dynamic_peer(evicted_id) {
+                        evicted_addrs.push(cla_addr);
+                    }
+                }
+            }
+            while self.dynamic_peers.len() >= MAX_DYNAMIC_UDP_PEERS {
+                if let Some(evicted_id) = self.dynamic_peers.pop_front()
+                    && let Some(cla_addr) = self.evict_dynamic_peer(evicted_id)
+                {
+                    evicted_addrs.push(cla_addr);
+                }
+            }
+            self.dynamic_peers.push_back(peer_engine);
+        }
+        if self.addr_to_engine.len() >= MAX_UDP_PEER_MAP_ENTRIES
+            && !self.addr_to_engine.contains_key(&peer_addr)
+        {
+            self.addr_to_engine.clear();
+        }
+        self.addr_to_engine.insert(peer_addr, peer_engine);
+        self.engine_to_addr.insert(peer_engine, peer_addr);
+
+        if !evicted_addrs.is_empty() {
+            let sink = self.sink.clone();
+            self.tasks.spawn(async move {
+                for cla_addr in evicted_addrs {
+                    let _ = sink.remove_peer(&cla_addr).await;
+                }
+            });
+        }
+
+        if is_new_peer {
+            info!("discovered new dynamic LTP peer Engine {peer_engine:?} at {peer_addr}");
+            let cla_addr = engine_id_to_cla_address(peer_engine);
+            let sink = self.sink.clone();
+            self.tasks.spawn(async move {
+                let _ = sink.add_peer(cla_addr, &[]).await;
+            });
+        }
+    }
+
     fn now_micros(&self) -> u64 {
         u64::try_from(self.start_time.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
@@ -694,7 +775,7 @@ impl Driver {
                             );
                             continue;
                         }
-                        if self.addr_to_engine.len() >= 1024
+                        if self.addr_to_engine.len() >= MAX_UDP_PEER_MAP_ENTRIES
                             && !self.addr_to_engine.contains_key(&peer_addr)
                         {
                             self.addr_to_engine.clear();
@@ -708,46 +789,7 @@ impl Driver {
                         );
                         continue;
                     } else {
-                        let is_new_peer = !self.engine_to_addr.contains_key(&peer_engine);
-                        if is_new_peer {
-                            if self.engine_to_addr.len() >= 1024 {
-                                self.engine_to_addr
-                                    .retain(|id, _| self.static_peers.contains_key(id));
-                                self.dynamic_peers.clear();
-                            }
-                            while self.dynamic_peers.len() >= MAX_DYNAMIC_UDP_PEERS {
-                                if let Some(evicted_id) = self.dynamic_peers.pop_front() {
-                                    if let Some(old_addr) = self.engine_to_addr.remove(&evicted_id)
-                                    {
-                                        self.addr_to_engine.remove(&old_addr);
-                                    }
-                                    let cla_addr = engine_id_to_cla_address(evicted_id);
-                                    let sink = self.sink.clone();
-                                    self.tasks.spawn(async move {
-                                        let _ = sink.remove_peer(&cla_addr).await;
-                                    });
-                                }
-                            }
-                            self.dynamic_peers.push_back(peer_engine);
-                        }
-                        if self.addr_to_engine.len() >= 1024
-                            && !self.addr_to_engine.contains_key(&peer_addr)
-                        {
-                            self.addr_to_engine.clear();
-                        }
-                        self.addr_to_engine.insert(peer_addr, peer_engine);
-                        self.engine_to_addr.insert(peer_engine, peer_addr);
-
-                        if is_new_peer {
-                            info!(
-                                "discovered new dynamic LTP peer Engine {peer_engine:?} at {peer_addr}"
-                            );
-                            let cla_addr = engine_id_to_cla_address(peer_engine);
-                            let sink = self.sink.clone();
-                            self.tasks.spawn(async move {
-                                let _ = sink.add_peer(cla_addr, &[]).await;
-                            });
-                        }
+                        self.record_dynamic_udp_peer(peer_engine, peer_addr);
                     }
 
                     if let Err(err) =
@@ -1579,11 +1621,6 @@ impl Driver {
                             }
                             Ok(None) => {}
                         }
-
-                        // Periodic cleanup of stale green reassemblies (older than 30s)
-                        if self.green_reassemblies.len() > 128 {
-                            self.prune_expired_green_reassemblies(Duration::from_secs(30));
-                        }
                     }
                 }
             }
@@ -2087,5 +2124,217 @@ mod tests {
             reply_rx.await.unwrap(),
             Ok(ForwardBundleResult::NoNeighbour)
         ));
+    }
+
+    struct RecordingPeerSink {
+        added: Arc<tokio::sync::Mutex<Vec<ClaAddress>>>,
+        removed: Arc<tokio::sync::Mutex<Vec<ClaAddress>>>,
+    }
+
+    #[hardy_bpa::async_trait]
+    impl Sink for RecordingPeerSink {
+        async fn unregister(&self) {}
+        async fn dispatch(
+            &self,
+            _peer_node: Option<&NodeId>,
+            _peer_addr: Option<&ClaAddress>,
+            _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
+        ) -> hardy_bpa::cla::Result<Acceptance> {
+            Ok(Acceptance::Accepted)
+        }
+        async fn add_peer(
+            &self,
+            cla_addr: ClaAddress,
+            _node_ids: &[NodeId],
+        ) -> hardy_bpa::cla::Result<bool> {
+            self.added.lock().await.push(cla_addr);
+            Ok(true)
+        }
+        async fn remove_peer(&self, cla_addr: &ClaAddress) -> hardy_bpa::cla::Result<bool> {
+            self.removed.lock().await.push(cla_addr.clone());
+            Ok(true)
+        }
+        async fn transfer_outcome(
+            &self,
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> hardy_bpa::cla::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_test_driver(
+        sink: Arc<dyn Sink>,
+        allow_unauthenticated_udp: bool,
+    ) -> (Driver, mpsc::Sender<DriverCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (tel_tx, _) = watch::channel(LtpDriverSnapshot::default());
+        let driver = Driver {
+            config: Config::default(),
+            allow_unauthenticated_udp,
+            engine: Engine::new(EngineConfig::default()),
+            sink,
+            tasks: Arc::new(TaskPool::new()),
+            cmd_rx,
+            abort_notify: Arc::new(tokio::sync::Notify::new()),
+            telemetry_tx: tel_tx,
+            start_time: Instant::now(),
+            static_peers: HashMap::new(),
+            allow_ip_migration_peers: HashSet::new(),
+            dynamic_peers: VecDeque::new(),
+            engine_to_addr: HashMap::new(),
+            addr_to_engine: HashMap::new(),
+            engine_to_node: HashMap::new(),
+            pending_transfers: HashMap::new(),
+            green_reassemblies: HashMap::new(),
+            total_green_bytes: 0,
+            paused: false,
+        };
+        (driver, cmd_tx)
+    }
+
+    fn test_peer_addr(subnet: u8, index: u16) -> SocketAddr {
+        let [hi, lo] = index.to_be_bytes();
+        SocketAddr::from(([10, subnet, hi, lo], 4556))
+    }
+
+    #[tokio::test]
+    async fn test_udp_dynamic_peer_sweep_at_1024_preserves_static_and_notifies_sink() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink {
+            added: added.clone(),
+            removed: removed.clone(),
+        });
+        let (mut driver, _cmd_tx) = make_test_driver(sink, true);
+
+        let static_count: u16 = 800;
+        let dynamic_count: u16 = 224;
+        assert_eq!(
+            usize::from(static_count) + usize::from(dynamic_count),
+            MAX_UDP_PEER_MAP_ENTRIES
+        );
+
+        for i in 1..=static_count {
+            let engine_id = EngineId(u64::from(i));
+            let addr = test_peer_addr(1, i);
+            driver.static_peers.insert(engine_id, addr);
+            driver.engine_to_addr.insert(engine_id, addr);
+            driver.addr_to_engine.insert(addr, engine_id);
+        }
+
+        for i in 0..dynamic_count {
+            let engine_id = EngineId(10_000 + u64::from(i));
+            let addr = test_peer_addr(2, i);
+            driver.record_dynamic_udp_peer(engine_id, addr);
+        }
+
+        assert_eq!(driver.engine_to_addr.len(), MAX_UDP_PEER_MAP_ENTRIES);
+        assert_eq!(driver.dynamic_peers.len(), usize::from(dynamic_count));
+        assert_eq!(driver.static_peers.len(), usize::from(static_count));
+
+        // Admitting one more dynamic peer crosses >= 1024, triggering a sweep of all 224
+        // dynamic peers while keeping all 800 static peers completely untouched.
+        let trigger_engine = EngineId(20_000);
+        let trigger_addr = test_peer_addr(3, 1);
+        driver.record_dynamic_udp_peer(trigger_engine, trigger_addr);
+
+        driver.tasks.shutdown().await;
+
+        assert_eq!(driver.static_peers.len(), usize::from(static_count));
+        assert_eq!(driver.engine_to_addr.len(), usize::from(static_count) + 1);
+        assert_eq!(
+            driver.dynamic_peers.iter().copied().collect::<Vec<_>>(),
+            vec![trigger_engine]
+        );
+        assert_eq!(
+            driver.engine_to_addr.get(&trigger_engine),
+            Some(&trigger_addr)
+        );
+        assert_eq!(
+            driver.addr_to_engine.get(&trigger_addr),
+            Some(&trigger_engine)
+        );
+
+        for i in 1..=static_count {
+            let engine_id = EngineId(u64::from(i));
+            let addr = test_peer_addr(1, i);
+            assert_eq!(driver.static_peers.get(&engine_id), Some(&addr));
+            assert_eq!(driver.engine_to_addr.get(&engine_id), Some(&addr));
+            assert_eq!(driver.addr_to_engine.get(&addr), Some(&engine_id));
+        }
+
+        for i in 0..dynamic_count {
+            let engine_id = EngineId(10_000 + u64::from(i));
+            let addr = test_peer_addr(2, i);
+            assert!(!driver.engine_to_addr.contains_key(&engine_id));
+            assert!(!driver.addr_to_engine.contains_key(&addr));
+        }
+
+        let expected_removed: Vec<ClaAddress> = (0..dynamic_count)
+            .map(|i| engine_id_to_cla_address(EngineId(10_000 + u64::from(i))))
+            .collect();
+        let actual_removed = removed.lock().await.clone();
+        assert_eq!(actual_removed, expected_removed);
+
+        let actual_added: HashSet<ClaAddress> = added.lock().await.iter().cloned().collect();
+        assert_eq!(actual_added.len(), usize::from(dynamic_count) + 1);
+        assert!(actual_added.contains(&engine_id_to_cla_address(trigger_engine)));
+    }
+
+    #[tokio::test]
+    async fn test_udp_dynamic_peer_sweep_with_1024_static_peers_preserves_all_static() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink {
+            added: added.clone(),
+            removed: removed.clone(),
+        });
+        let (mut driver, _cmd_tx) = make_test_driver(sink, true);
+
+        let static_count: u16 = 1024;
+        for i in 1..=static_count {
+            let engine_id = EngineId(u64::from(i));
+            let addr = test_peer_addr(1, i);
+            driver.static_peers.insert(engine_id, addr);
+            driver.engine_to_addr.insert(engine_id, addr);
+            driver.addr_to_engine.insert(addr, engine_id);
+        }
+
+        let first_dyn = EngineId(30_000);
+        let first_addr = test_peer_addr(4, 1);
+        let second_dyn = EngineId(30_001);
+        let second_addr = test_peer_addr(4, 2);
+
+        driver.record_dynamic_udp_peer(first_dyn, first_addr);
+        driver.record_dynamic_udp_peer(second_dyn, second_addr);
+
+        driver.tasks.shutdown().await;
+
+        assert_eq!(driver.static_peers.len(), usize::from(static_count));
+        assert_eq!(driver.engine_to_addr.len(), usize::from(static_count) + 1);
+        for i in 1..=static_count {
+            let engine_id = EngineId(u64::from(i));
+            let addr = test_peer_addr(1, i);
+            assert_eq!(driver.engine_to_addr.get(&engine_id), Some(&addr));
+        }
+        assert!(!driver.engine_to_addr.contains_key(&first_dyn));
+        assert_eq!(driver.engine_to_addr.get(&second_dyn), Some(&second_addr));
+        assert_eq!(
+            driver.dynamic_peers.iter().copied().collect::<Vec<_>>(),
+            vec![second_dyn]
+        );
+        assert_eq!(
+            removed.lock().await.clone(),
+            vec![engine_id_to_cla_address(first_dyn)]
+        );
+        let actual_added: HashSet<ClaAddress> = added.lock().await.iter().cloned().collect();
+        assert_eq!(
+            actual_added,
+            HashSet::from([
+                engine_id_to_cla_address(first_dyn),
+                engine_id_to_cla_address(second_dyn),
+            ])
+        );
     }
 }
