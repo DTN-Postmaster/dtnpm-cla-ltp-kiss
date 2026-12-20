@@ -120,6 +120,7 @@ async fn test_udp_cla_nominal_transfer() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_1 = LtpCla::new(cfg_1);
     cla_1.on_register(sink_1, &[], None).await;
@@ -142,6 +143,7 @@ async fn test_udp_cla_nominal_transfer() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_2 = LtpCla::new(cfg_2);
     cla_2.on_register(sink_2, &[], None).await;
@@ -286,6 +288,7 @@ async fn test_kiss_tcp_cla_nominal_transfer() {
             node_id: Some(node_id_2.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_1 = LtpCla::new(cfg_1);
     cla_1.on_register(sink_1, &[], None).await;
@@ -305,6 +308,7 @@ async fn test_kiss_tcp_cla_nominal_transfer() {
             node_id: Some(node_id_1.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_2 = LtpCla::new(cfg_2);
     cla_2.on_register(sink_2, &[], None).await;
@@ -402,6 +406,7 @@ async fn test_kiss_tcp_reconnection_and_backoff() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     let cla = LtpCla::new(cfg);
@@ -499,6 +504,7 @@ async fn test_s17_multi_station_kiss_tcp_peer_resolution() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
 
     let cla = LtpCla::new(cfg);
@@ -589,6 +595,7 @@ async fn test_s18_driver_shutdown_notifies_pending_transfers() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
 
     let cla = LtpCla::new(cfg);
@@ -652,6 +659,7 @@ async fn test_s37_udp_keepalive_packet_discarded() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -756,6 +764,7 @@ async fn test_s39_udp_peer_port_migration_dynamic_rebinding() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -874,6 +883,7 @@ async fn test_s40_udp_addr_to_engine_table_eviction() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -993,6 +1003,7 @@ async fn test_s41_kiss_tcp_extreme_stream_fragmentation() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -1114,6 +1125,7 @@ async fn test_s42_kiss_tcp_accumulator_overflow_and_recovery() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -1231,6 +1243,7 @@ async fn test_s43_kiss_tcp_non_data_commands_ignored() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -1361,6 +1374,7 @@ async fn test_s44_transfer_outcome_failed_on_remote_cancellation_or_timeout() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -1443,6 +1457,7 @@ async fn test_s45_client_service_filtered_before_dispatch() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -1529,6 +1544,7 @@ async fn test_s46_concurrent_bidirectional_multi_bundle_stress() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_1 = LtpCla::new(cfg_1);
     cla_1.on_register(sink_1, &[], None).await;
@@ -1551,6 +1567,7 @@ async fn test_s46_concurrent_bidirectional_multi_bundle_stress() {
             node_id: None,
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_2 = LtpCla::new(cfg_2);
     cla_2.on_register(sink_2, &[], None).await;
@@ -2363,6 +2380,7 @@ async fn test_kiss_tcp_leaky_bucket_transfer() {
             node_id: Some(node_id_2.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_1 = LtpCla::new(cfg_1);
     cla_1.on_register(sink_1, &[], None).await;
@@ -2382,6 +2400,7 @@ async fn test_kiss_tcp_leaky_bucket_transfer() {
             node_id: Some(node_id_1.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_2 = LtpCla::new(cfg_2);
     cla_2.on_register(sink_2, &[], None).await;
@@ -2499,6 +2518,7 @@ async fn test_kiss_tcp_half_duplex_wait_for_report() {
             node_id: Some(node_id_2.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_1 = LtpCla::new(cfg_1);
     cla_1.on_register(sink_1, &[], None).await;
@@ -2519,6 +2539,7 @@ async fn test_kiss_tcp_half_duplex_wait_for_report() {
             node_id: Some(node_id_1.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_2 = LtpCla::new(cfg_2);
     cla_2.on_register(sink_2, &[], None).await;
@@ -2636,6 +2657,7 @@ async fn test_kiss_tcp_half_duplex_fixed_dwell() {
             node_id: Some(node_id_2.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_1 = LtpCla::new(cfg_1);
     cla_1.on_register(sink_1, &[], None).await;
@@ -2656,6 +2678,7 @@ async fn test_kiss_tcp_half_duplex_fixed_dwell() {
             node_id: Some(node_id_1.clone()),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla_2 = LtpCla::new(cfg_2);
     cla_2.on_register(sink_2, &[], None).await;
@@ -3228,6 +3251,7 @@ async fn test_kiss_tcp_half_duplex_wait_for_report_matches_session_id()
             node_id: Some(node_id_2),
             ..Default::default()
         }],
+        ..Default::default()
     };
     let cla = LtpCla::new(cfg);
     cla.on_register(sink, &[], None).await;
@@ -3446,4 +3470,249 @@ async fn test_kiss_tcp_half_duplex_wait_for_report_matches_session_id()
 
     cla.unregister().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_udp_cla_sender_restart_delivers_first_bundle_to_live_receiver() {
+    struct TempStateDir(std::path::PathBuf);
+    impl TempStateDir {
+        fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "dtnpm_ltp_loopback_restart_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp state dir");
+            Self(path)
+        }
+    }
+    impl Drop for TempStateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let state_dir = TempStateDir::new();
+    let node_id_1: NodeId = "dtn://node-1/".parse().unwrap();
+    let node_id_2: NodeId = "dtn://node-2/".parse().unwrap();
+
+    // Live receiver (Engine 2) stays running across sender restarts, retaining
+    // closed_recv_sessions_set for all sessions from Engine 1.
+    let (disp_tx_2, mut disp_rx_2) = mpsc::channel(16);
+    let (outc_tx_2, _outc_rx_2) = mpsc::channel(16);
+    let sink_2 = Box::new(MockSink {
+        dispatches: disp_tx_2,
+        outcomes: outc_tx_2,
+    });
+    let cfg_2 = Config {
+        engine_id: EngineId(2),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_millis(50),
+        ack_margin: Duration::from_millis(25),
+        checkpoint_rtx_limit: 5,
+        report_rtx_limit: 5,
+        ..Default::default()
+    };
+    let cla_2 = LtpCla::new(cfg_2);
+    cla_2.on_register(sink_2, &[], None).await;
+    let addr_2 = cla_2.local_addr().await.expect("cla_2 local addr");
+
+    let make_sender_cfg = || Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_millis(50),
+        ack_margin: Duration::from_millis(25),
+        checkpoint_rtx_limit: 5,
+        report_rtx_limit: 5,
+        session_state_dir: Some(state_dir.0.clone()),
+        session_block_size: 10,
+        ..Default::default()
+    };
+
+    // 1. First sender run: send 3 bundles (sessions #1, #2, #3).
+    {
+        let (disp_tx_1, _disp_rx_1) = mpsc::channel(16);
+        let (outc_tx_1, mut outc_rx_1) = mpsc::channel(16);
+        let sink_1 = Box::new(MockSink {
+            dispatches: disp_tx_1,
+            outcomes: outc_tx_1,
+        });
+        let cla_1 = LtpCla::new(make_sender_cfg());
+        cla_1.on_register(sink_1, &[], None).await;
+        let addr_1 = cla_1.local_addr().await.expect("cla_1 local addr");
+
+        cla_1
+            .register_peer(EngineId(2), addr_2, Some(node_id_2.clone()))
+            .await
+            .unwrap();
+        cla_2
+            .register_peer(EngineId(1), addr_1, Some(node_id_1.clone()))
+            .await
+            .unwrap();
+
+        for i in 1..=3u8 {
+            let payload = vec![i; 64];
+            let bundle_id = create_test_bundle_id(&format!("node-1-run1-{i}"));
+            let mut stream = Bytes::copy_from_slice(&payload);
+            let res = cla_1
+                .forward(
+                    None,
+                    &ClaAddress::Tcp(addr_2),
+                    &bundle_id,
+                    payload.len() as u64,
+                    &mut stream,
+                )
+                .await
+                .expect("forward succeeds");
+            assert!(matches!(res, ForwardBundleResult::Accepted));
+
+            let (_pn, _pa, rx_bytes) =
+                tokio::time::timeout(Duration::from_secs(5), disp_rx_2.recv())
+                    .await
+                    .expect("receiver dispatch timeout")
+                    .expect("receiver dispatch");
+            assert_eq!(rx_bytes.as_ref(), payload.as_slice());
+
+            let (done_id, outcome) = tokio::time::timeout(Duration::from_secs(5), outc_rx_1.recv())
+                .await
+                .expect("sender outcome timeout")
+                .expect("sender outcome");
+            assert_eq!(done_id, bundle_id);
+            assert_eq!(outcome, TransferOutcome::Completed);
+        }
+
+        cla_1.unregister().await;
+    }
+    let state_path = state_dir.0.join("ltp_session_engine_1.state");
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap().trim(),
+        "4",
+        "clean shutdown after 3 sessions must compact state to 4"
+    );
+
+    // 2. Clean restart of sender: first bundle after restart MUST be delivered by live receiver.
+    {
+        let (disp_tx_1, _disp_rx_1) = mpsc::channel(16);
+        let (outc_tx_1, mut outc_rx_1) = mpsc::channel(16);
+        let sink_1 = Box::new(MockSink {
+            dispatches: disp_tx_1,
+            outcomes: outc_tx_1,
+        });
+        let cla_1 = LtpCla::new(make_sender_cfg());
+        cla_1.on_register(sink_1, &[], None).await;
+        let addr_1 = cla_1.local_addr().await.expect("cla_1 restart local addr");
+
+        cla_1
+            .register_peer(EngineId(2), addr_2, Some(node_id_2.clone()))
+            .await
+            .unwrap();
+        cla_2
+            .register_peer(EngineId(1), addr_1, Some(node_id_1.clone()))
+            .await
+            .unwrap();
+
+        let payload = b"first-bundle-after-clean-restart".to_vec();
+        let bundle_id = create_test_bundle_id("node-1-run2-first");
+        let mut stream = Bytes::copy_from_slice(&payload);
+        let res = cla_1
+            .forward(
+                None,
+                &ClaAddress::Tcp(addr_2),
+                &bundle_id,
+                payload.len() as u64,
+                &mut stream,
+            )
+            .await
+            .expect("forward after clean restart succeeds");
+        assert!(matches!(res, ForwardBundleResult::Accepted));
+
+        let (_pn, _pa, rx_bytes) = tokio::time::timeout(Duration::from_secs(5), disp_rx_2.recv())
+            .await
+            .expect("receiver must deliver first bundle after clean restart")
+            .expect("receiver dispatch");
+        assert_eq!(rx_bytes.as_ref(), payload.as_slice());
+
+        let (done_id, outcome) = tokio::time::timeout(Duration::from_secs(5), outc_rx_1.recv())
+            .await
+            .expect("sender outcome timeout")
+            .expect("sender outcome");
+        assert_eq!(done_id, bundle_id);
+        assert_eq!(outcome, TransferOutcome::Completed);
+
+        cla_1.unregister().await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap().trim(),
+        "5",
+        "clean shutdown after 1 session from 4 must compact state to 5"
+    );
+
+    // 3. Simulated crash restart: restore the pre-reserved block boundary (14) on disk
+    // without shutdown compaction and verify the first bundle after restart is delivered.
+    std::fs::write(&state_path, "14\n").expect("simulate pre-reserved block boundary on crash");
+    {
+        let (disp_tx_1, _disp_rx_1) = mpsc::channel(16);
+        let (outc_tx_1, mut outc_rx_1) = mpsc::channel(16);
+        let sink_1 = Box::new(MockSink {
+            dispatches: disp_tx_1,
+            outcomes: outc_tx_1,
+        });
+        let cla_1 = LtpCla::new(make_sender_cfg());
+        cla_1.on_register(sink_1, &[], None).await;
+        let addr_1 = cla_1.local_addr().await.expect("cla_1 crash local addr");
+
+        cla_1
+            .register_peer(EngineId(2), addr_2, Some(node_id_2.clone()))
+            .await
+            .unwrap();
+        cla_2
+            .register_peer(EngineId(1), addr_1, Some(node_id_1.clone()))
+            .await
+            .unwrap();
+
+        let payload = b"first-bundle-after-crash-restart".to_vec();
+        let bundle_id = create_test_bundle_id("node-1-run3-crash");
+        let mut stream = Bytes::copy_from_slice(&payload);
+        let res = cla_1
+            .forward(
+                None,
+                &ClaAddress::Tcp(addr_2),
+                &bundle_id,
+                payload.len() as u64,
+                &mut stream,
+            )
+            .await
+            .expect("forward after crash restart succeeds");
+        assert!(matches!(res, ForwardBundleResult::Accepted));
+
+        let (_pn, _pa, rx_bytes) = tokio::time::timeout(Duration::from_secs(5), disp_rx_2.recv())
+            .await
+            .expect("receiver must deliver first bundle after crash restart")
+            .expect("receiver dispatch");
+        assert_eq!(rx_bytes.as_ref(), payload.as_slice());
+
+        let (done_id, outcome) = tokio::time::timeout(Duration::from_secs(5), outc_rx_1.recv())
+            .await
+            .expect("sender outcome timeout")
+            .expect("sender outcome");
+        assert_eq!(done_id, bundle_id);
+        assert_eq!(outcome, TransferOutcome::Completed);
+
+        cla_1.unregister().await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap().trim(),
+        "15",
+        "clean shutdown after crash-restart session 14 must compact state to 15"
+    );
+
+    cla_2.unregister().await;
 }

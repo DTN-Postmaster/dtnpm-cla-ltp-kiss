@@ -230,6 +230,12 @@ impl Engine {
         self.config.engine_id
     }
 
+    /// Returns the next session number that will be assigned to an outbound transmission session.
+    #[must_use]
+    pub fn next_session_number(&self) -> u64 {
+        self.next_session_number
+    }
+
     /// Returns the number of active send sessions.
     #[must_use]
     pub fn active_send_sessions(&self) -> usize {

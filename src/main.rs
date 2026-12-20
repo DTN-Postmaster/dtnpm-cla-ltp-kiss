@@ -6,7 +6,7 @@ use clap::Parser;
 use dtnpm_cla_ltp_kiss::{Config, LtpCla};
 use dtnpm_core::{BpaClient, GrpcBpaClient, resolve_grpc_port};
 use hardy_bpa::bpa::BpaRegistration;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -41,6 +41,46 @@ struct Args {
     /// Allow unauthenticated dynamic UDP peers and cross-IP peer migrations (unsafe on untrusted networks)
     #[arg(long, env = "DTN_LTP_ALLOW_UNAUTHENTICATED_UDP")]
     allow_unauthenticated_udp: bool,
+
+    /// Directory for persisting per-engine LTP session counter state across restarts
+    #[arg(long, env = "DTN_LTP_STATE_DIR", value_name = "PATH")]
+    state_dir: Option<PathBuf>,
+}
+
+fn default_standalone_state_dir() -> Option<PathBuf> {
+    if let Ok(xdg_state) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg_state.trim();
+        let path = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && path.is_absolute() {
+            return Some(path.join("dtnpm-cla-ltp-kiss"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        let path = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && path.is_absolute() {
+            return Some(path.join(".local").join("state").join("dtnpm-cla-ltp-kiss"));
+        }
+    }
+    None
+}
+
+async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
 }
 
 fn resolve_auth_token(
@@ -78,7 +118,18 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let cfg = load_config(args.config.as_ref())?;
+    let mut cfg = load_config(args.config.as_ref())?;
+    if let Some(state_dir) = args.state_dir {
+        cfg.session_state_dir = Some(state_dir);
+    } else if cfg.session_state_dir.is_none() {
+        if let Some(default_dir) = default_standalone_state_dir() {
+            cfg.session_state_dir = Some(default_dir);
+        } else {
+            warn!(
+                "Neither --state-dir, session-state-dir, XDG_STATE_HOME, nor HOME is set; LTP session counter will not persist across restarts"
+            );
+        }
+    }
     let auth_token = resolve_auth_token(args.token, args.token_file.as_ref())?;
     let grpc_addr = args
         .bpa_grpc
@@ -94,8 +145,9 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(LtpCla::new(cfg).with_allow_unauthenticated_udp(args.allow_unauthenticated_udp));
     let init = cla.cla_init();
 
+    let cla_dyn: Arc<dyn hardy_bpa::cla::Cla> = cla.clone();
     let node_ids = client
-        .register_cla(args.name.clone(), cla, None, init)
+        .register_cla(args.name.clone(), cla_dyn, None, init)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -104,8 +156,9 @@ async fn main() -> anyhow::Result<()> {
             )
         })?;
 
-    info!(?node_ids, "LTP CLA registered; waiting for Ctrl+C");
-    tokio::signal::ctrl_c().await?;
+    info!(?node_ids, "LTP CLA registered; waiting for shutdown signal");
+    wait_for_shutdown_signal().await?;
     info!("Shutting down dtnpm-cla-ltp-kiss");
+    cla.unregister().await;
     Ok(())
 }

@@ -24,6 +24,7 @@ use hardy_ltp::types::{EngineId, SessionId};
 use crate::cla::engine_id_to_cla_address;
 use crate::config::{Config, TransportMode};
 use crate::error::{Error, Result};
+use crate::session_store::SessionCounterStore;
 
 /// Live telemetry snapshot exposed by the LTP driver.
 #[derive(Debug, Clone, Default)]
@@ -240,6 +241,7 @@ pub struct Driver {
     config: Config,
     allow_unauthenticated_udp: bool,
     engine: Engine,
+    session_store: SessionCounterStore,
     sink: Arc<dyn Sink>,
     tasks: Arc<TaskPool>,
     cmd_rx: mpsc::Receiver<DriverCommand>,
@@ -427,6 +429,42 @@ impl Driver {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let start_time = Instant::now();
+            let state_dir_owned = config.session_state_dir.clone();
+            let open_engine_id = config.engine_id;
+            let open_block_size = config.session_block_size;
+            let open_initial = config.initial_session_number;
+            let open_result = tokio::task::spawn_blocking(move || {
+                SessionCounterStore::open(
+                    state_dir_owned.as_deref(),
+                    open_engine_id,
+                    open_block_size,
+                    open_initial,
+                )
+            })
+            .await;
+            let session_store = match open_result {
+                Ok(Ok(store)) => store,
+                Ok(Err(err)) => {
+                    warn!(
+                        "Failed to open persistent LTP session state for Engine {:?}: {err}; falling back to in-memory session counter",
+                        config.engine_id
+                    );
+                    SessionCounterStore::in_memory(
+                        config.initial_session_number.unwrap_or(1).max(1),
+                        config.session_block_size,
+                    )
+                }
+                Err(err) => {
+                    warn!(
+                        "Blocking task failed while opening LTP session state for Engine {:?}: {err}; falling back to in-memory session counter",
+                        config.engine_id
+                    );
+                    SessionCounterStore::in_memory(
+                        config.initial_session_number.unwrap_or(1).max(1),
+                        config.session_block_size,
+                    )
+                }
+            };
             let engine_cfg = EngineConfig {
                 engine_id: config.engine_id,
                 max_segment_payload_len: config.max_segment_payload_len,
@@ -434,6 +472,7 @@ impl Driver {
                 report_rtx_limit: config.report_rtx_limit,
                 rtt_micros: u64::try_from(config.rtt.as_micros()).unwrap_or(u64::MAX),
                 ack_margin_micros: u64::try_from(config.ack_margin.as_micros()).unwrap_or(u64::MAX),
+                initial_session_number: session_store.initial_session_number(),
                 allowed_client_services: Some(vec![1]),
                 ..Default::default()
             };
@@ -459,6 +498,7 @@ impl Driver {
                 config,
                 allow_unauthenticated_udp,
                 engine,
+                session_store,
                 sink,
                 tasks,
                 cmd_rx,
@@ -479,6 +519,17 @@ impl Driver {
 
             if let Err(err) = driver.run(addr_tx).await {
                 error!("LTP driver exited with error: {err}");
+            }
+
+            if let Err(err) = driver
+                .session_store
+                .flush_on_shutdown_async(driver.engine.next_session_number())
+                .await
+            {
+                warn!(
+                    "Failed to flush LTP session state on shutdown for Engine {:?}: {err}",
+                    driver.config.engine_id
+                );
             }
 
             // Clean shutdown: notify all remaining pending transfers with Failed outcome
@@ -1294,11 +1345,19 @@ impl Driver {
                     return Ok(true);
                 }
                 let now = self.now_micros();
+                let next_session = self.engine.next_session_number();
+                if let Err(err) = self.session_store.ensure_reserved_async(next_session).await {
+                    warn!(
+                        "Failed to persist next LTP session block for Engine {:?}: {err}",
+                        self.config.engine_id
+                    );
+                }
                 match self
                     .engine
                     .request_transmission(destination_engine, 1, data, red_len, now)
                 {
                     Ok(session_id) => {
+                        self.session_store.note_allocated(session_id.number);
                         self.pending_transfers.insert(session_id, bundle_id);
                         let _ = reply_tx.send(Ok(ForwardBundleResult::Accepted));
                     }
@@ -2086,6 +2145,7 @@ mod tests {
             config: cfg,
             allow_unauthenticated_udp: false,
             engine: Engine::new(EngineConfig::default()),
+            session_store: SessionCounterStore::in_memory(1, 1000),
             sink: Arc::new(NoopSink),
             tasks: Arc::new(TaskPool::new()),
             cmd_rx,
@@ -2173,6 +2233,7 @@ mod tests {
             config: Config::default(),
             allow_unauthenticated_udp,
             engine: Engine::new(EngineConfig::default()),
+            session_store: SessionCounterStore::in_memory(1, 1000),
             sink,
             tasks: Arc::new(TaskPool::new()),
             cmd_rx,

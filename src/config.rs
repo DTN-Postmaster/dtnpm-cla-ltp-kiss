@@ -1,6 +1,7 @@
 //! Configuration for the LTP Convergence Layer Adapter.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::vec::Vec;
 
@@ -45,6 +46,10 @@ const fn default_turnaround_timeout() -> Duration {
 
 const fn default_dwell_time() -> Duration {
     Duration::from_millis(500)
+}
+
+const fn default_session_block_size() -> u64 {
+    crate::session_store::DEFAULT_SESSION_BLOCK_SIZE
 }
 
 /// Turnaround pacing mode when operating over a half-duplex (simplex) radio channel.
@@ -334,6 +339,18 @@ pub struct Config {
     /// Pre-configured peer entries.
     #[cfg_attr(feature = "serde", serde(default))]
     pub peers: Vec<PeerEntry>,
+    /// Directory for persisting per-`engine_id` LTP session counter state.
+    ///
+    /// When `None`, session numbers are kept in memory only (unless overridden by
+    /// `initial_session_number`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub session_state_dir: Option<PathBuf>,
+    /// Number of session IDs reserved per atomic state write (default 1000).
+    #[cfg_attr(feature = "serde", serde(default = "default_session_block_size"))]
+    pub session_block_size: u64,
+    /// Optional minimum starting session number floor (must be >= 1).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub initial_session_number: Option<u64>,
 }
 
 impl Default for Config {
@@ -349,6 +366,9 @@ impl Default for Config {
             checkpoint_rtx_limit: default_rtx_limit(),
             report_rtx_limit: default_rtx_limit(),
             peers: Vec::new(),
+            session_state_dir: None,
+            session_block_size: default_session_block_size(),
+            initial_session_number: None,
         }
     }
 }
@@ -397,5 +417,35 @@ dwell-time: 750ms
             }
             _ => panic!("Expected KissTcp"),
         }
+    }
+
+    #[test]
+    fn test_serde_config_session_persistence_fields() {
+        let minimal_yaml = r#"
+engine-id: 7
+"#;
+        let cfg_default: Config = yaml_serde::from_str(minimal_yaml).unwrap();
+        assert_eq!(cfg_default.engine_id, EngineId(7));
+        assert_eq!(cfg_default.session_state_dir, None);
+        assert_eq!(
+            cfg_default.session_block_size,
+            crate::session_store::DEFAULT_SESSION_BLOCK_SIZE
+        );
+        assert_eq!(cfg_default.initial_session_number, None);
+
+        let custom_yaml = r#"
+engine-id: 42
+session-state-dir: /var/lib/dtnpm/ltp-state
+session-block-size: 250
+initial-session-number: 9001
+"#;
+        let cfg_custom: Config = yaml_serde::from_str(custom_yaml).unwrap();
+        assert_eq!(cfg_custom.engine_id, EngineId(42));
+        assert_eq!(
+            cfg_custom.session_state_dir,
+            Some(PathBuf::from("/var/lib/dtnpm/ltp-state"))
+        );
+        assert_eq!(cfg_custom.session_block_size, 250);
+        assert_eq!(cfg_custom.initial_session_number, Some(9001));
     }
 }

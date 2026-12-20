@@ -100,6 +100,28 @@ impl LtpCla {
         self
     }
 
+    /// Configures the directory used to persist per-`engine_id` LTP session counters.
+    #[must_use]
+    pub fn with_session_state_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.config.session_state_dir = Some(dir.into());
+        self
+    }
+
+    /// Configures the block size for persistent LTP session counter reservation.
+    #[must_use]
+    pub fn with_session_block_size(mut self, block_size: u64) -> Self {
+        self.config.session_block_size =
+            block_size.clamp(1, crate::session_store::MAX_SESSION_BLOCK_SIZE);
+        self
+    }
+
+    /// Configures a minimum starting session number floor (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_initial_session_number(mut self, initial: u64) -> Self {
+        self.config.initial_session_number = Some(initial.max(1));
+        self
+    }
+
     /// Returns the local bound socket address once registered.
     pub async fn local_addr(&self) -> Result<SocketAddr> {
         let inner_guard = self.inner.read().await;
