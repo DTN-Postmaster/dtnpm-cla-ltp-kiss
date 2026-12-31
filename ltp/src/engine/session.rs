@@ -1,10 +1,12 @@
 //! Session representations for sending and receiving LTP blocks (RFC 5326 §8).
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use bytes::Bytes;
+
+use crate::bounded::BoundedSet;
 
 use crate::range::RangeSet;
 use crate::segment::ReportSegment;
@@ -50,8 +52,8 @@ pub struct SendSession {
     pub checkpoints: BTreeMap<u64, CheckpointRecord>,
     /// Cumulative union of all received report claims.
     pub claims_received: RangeSet,
-    /// Set of report serials already processed for deduplication.
-    pub report_serials_seen: BTreeSet<u64>,
+    /// Bounded set of report serials already processed for deduplication.
+    pub report_serials_seen: BoundedSet<u64>,
     /// True once the EOB segment has been queued/emitted.
     pub eob_sent: bool,
     /// Monotonic timestamp of last session activity in microseconds.
@@ -85,13 +87,20 @@ impl SendSession {
             last_cp_serial: initial_cp_serial,
             checkpoints: BTreeMap::new(),
             claims_received: RangeSet::new(),
-            report_serials_seen: BTreeSet::new(),
+            report_serials_seen: BoundedSet::new(256),
             eob_sent: false,
             last_activity: now,
             cancel_reason: None,
             cancel_retries: 0,
             rxmt_cycles: 0,
         }
+    }
+
+    /// Configures the maximum number of distinct report serials tracked by this session.
+    #[must_use]
+    pub fn with_max_report_serials_seen(mut self, max_report_serials_seen: usize) -> Self {
+        self.report_serials_seen = BoundedSet::new(max_report_serials_seen);
+        self
     }
 
     /// Returns true if the red part has been fully claimed and all block segments emitted.

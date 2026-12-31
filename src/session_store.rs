@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dtnpm_core::secure_fs::{open_regular_nofollow, warn_if_permissive_mode};
 use hardy_ltp::types::EngineId;
 
 /// Default number of LTP session numbers reserved per persistent disk write.
@@ -42,93 +43,28 @@ fn ensure_state_dir(dir: &Path) -> io::Result<()> {
     }
     builder.create(dir)?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(dir)?;
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            tracing::warn!(
-                path = %dir.display(),
-                mode = format_args!("{:04o}", mode & 0o7777),
-                "LTP session state directory has overly permissive permissions (expected 0700)"
-            );
-        }
-    }
+    warn_if_permissive_mode(dir, "LTP session state directory");
 
     Ok(())
-}
-
-#[cfg(unix)]
-fn is_nofollow_symlink_error(err: &io::Error) -> bool {
-    if err.raw_os_error() == Some(libc::ELOOP) {
-        return true;
-    }
-    #[cfg(target_os = "freebsd")]
-    if err.raw_os_error() == Some(libc::EMLINK) {
-        return true;
-    }
-    #[cfg(target_os = "netbsd")]
-    if err.raw_os_error() == Some(libc::EFTYPE) {
-        return true;
-    }
-    false
 }
 
 /// Reads and parses a persisted `u64` session counter without following symlinks or
 /// allocating unbounded memory. Returns `Ok(None)` if the file does not exist.
 fn read_state_u64(path: &Path) -> io::Result<Option<u64>> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        match opts.open(path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) if is_nofollow_symlink_error(&err) => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "LTP session state path {} is a symbolic link",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(err) => return Err(err),
-        }
-    };
-
-    #[cfg(not(unix))]
-    let file = {
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        if !meta.file_type().is_file() {
+    let file = match open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => return Err(err),
+        Err(err) => {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 format!(
-                    "LTP session state path {} is not a regular file",
+                    "LTP session state path {} is not a regular file: {err}",
                     path.display()
                 ),
             ));
         }
-        std::fs::File::open(path)?
     };
-
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "LTP session state path {} is not a regular file",
-                path.display()
-            ),
-        ));
-    }
 
     let mut buf = Vec::with_capacity(32);
     file.take(MAX_STATE_FILE_BYTES + 1).read_to_end(&mut buf)?;

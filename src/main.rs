@@ -1,18 +1,15 @@
-use std::fmt;
-use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use dtnpm_cla_ltp_kiss::{Config, LtpCla};
-use dtnpm_core::{BpaClient, GrpcBpaClient, resolve_grpc_port};
+use dtnpm_core::secure_fs::{DEFAULT_MAX_TOKEN_FILE_BYTES, resolve_cli_token};
+use dtnpm_core::{BpaClient, ExposeSecret, GrpcBpaClient, SecretString, resolve_grpc_port};
 use hardy_bpa::bpa::BpaRegistration;
 use tracing::{info, warn};
 
-const MAX_TOKEN_FILE_BYTES: u64 = 4096;
-
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
     name = "dtnpm-cla-ltp-kiss",
     about = "Standalone LTP/KISS CLA process connecting to a Hardy BPA via gRPC"
@@ -32,7 +29,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN_FILE", value_name = "PATH")]
@@ -53,22 +50,6 @@ struct Args {
     /// Directory for persisting per-engine LTP session counter state across restarts
     #[arg(long, env = "DTN_LTP_STATE_DIR", value_name = "PATH")]
     state_dir: Option<PathBuf>,
-}
-
-impl fmt::Debug for Args {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Args")
-            .field("bpa_grpc", &self.bpa_grpc)
-            .field("name", &self.name)
-            .field("config", &self.config)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .field("token_file", &self.token_file)
-            .field("socket", &self.socket)
-            .field("allow_unauthenticated_udp", &self.allow_unauthenticated_udp)
-            .field("allow_unidentified_rf", &self.allow_unidentified_rf)
-            .field("state_dir", &self.state_dir)
-            .finish()
-    }
 }
 
 fn default_standalone_state_dir() -> Option<PathBuf> {
@@ -108,50 +89,10 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
 }
 
 fn resolve_auth_token(
-    token: Option<String>,
-    token_file: Option<&PathBuf>,
-) -> anyhow::Result<Option<String>> {
-    if token.is_some() {
-        warn!(
-            "Bearer token supplied directly via --token or DTN_HDY_TOKEN; prefer --token-file with 0600 permissions to avoid exposing secrets in process listings or environment"
-        );
-    }
-    if let Some(path) = token_file {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("Failed to read token file {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = file.metadata() {
-                let mode = meta.permissions().mode();
-                if mode & 0o077 != 0 {
-                    warn!(
-                        path = %path.display(),
-                        mode = format_args!("{:04o}", mode & 0o7777),
-                        "Token file has overly permissive permissions (expected 0600 or stricter)"
-                    );
-                }
-            }
-        }
-        let mut buf = Vec::new();
-        file.take(MAX_TOKEN_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .with_context(|| format!("Failed to read token file {}", path.display()))?;
-        if buf.len() as u64 > MAX_TOKEN_FILE_BYTES {
-            anyhow::bail!(
-                "Token file {} exceeds maximum allowed size of {MAX_TOKEN_FILE_BYTES} bytes",
-                path.display()
-            );
-        }
-        let raw = String::from_utf8(buf)
-            .with_context(|| format!("Token file {} is not valid UTF-8", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    Ok(token)
+    token: Option<SecretString>,
+    token_file: Option<&Path>,
+) -> anyhow::Result<Option<SecretString>> {
+    resolve_cli_token(token, token_file, DEFAULT_MAX_TOKEN_FILE_BYTES)
 }
 
 fn load_config(path: Option<&PathBuf>) -> anyhow::Result<Config> {
@@ -185,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    let auth_token = resolve_auth_token(args.token, args.token_file.as_ref())?;
+    let auth_token = resolve_auth_token(args.token, args.token_file.as_deref())?;
     let grpc_addr = args
         .bpa_grpc
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", resolve_grpc_port(None)));
@@ -193,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
     info!(name = %args.name, grpc = %grpc_addr, "Starting dtnpm-cla-ltp-kiss");
     let client = Arc::new(GrpcBpaClient::with_auth(
         &grpc_addr,
-        auth_token.as_deref(),
+        auth_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     ));
     if args.allow_unidentified_rf {
@@ -245,7 +186,7 @@ mod tests {
     fn test_resolve_auth_token_rejects_oversized_token_file() {
         let oversized = unique_temp_file("oversized");
         std::fs::write(&oversized, "a".repeat(4097)).expect("write oversized token file");
-        let res = resolve_auth_token(None, Some(&oversized));
+        let res = resolve_auth_token(None, Some(oversized.as_path()));
         let _ = std::fs::remove_file(&oversized);
         assert!(
             res.is_err(),
@@ -255,10 +196,12 @@ mod tests {
         let exact = unique_temp_file("exact");
         let payload = "b".repeat(4096);
         std::fs::write(&exact, &payload).expect("write exact-limit token file");
-        let res_exact = resolve_auth_token(None, Some(&exact));
+        let res_exact = resolve_auth_token(None, Some(exact.as_path()));
         let _ = std::fs::remove_file(&exact);
         assert_eq!(
-            res_exact.expect("4096-byte token file must succeed"),
+            res_exact
+                .expect("4096-byte token file must succeed")
+                .map(|s| s.expose_secret().to_owned()),
             Some(payload)
         );
     }
@@ -274,7 +217,7 @@ mod tests {
             "Args Debug output must never leak plaintext token: {formatted}"
         );
         assert!(
-            formatted.contains("<redacted>"),
+            formatted.contains("REDACTED"),
             "Args Debug output must display redacted placeholder: {formatted}"
         );
     }

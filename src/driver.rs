@@ -1,6 +1,6 @@
 //! Background runtime driver coordinating the LTP sans-I/O Engine with network I/O.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 
+use dtnpm_core::bounded::BoundedVecDeque;
 use dtnpm_core::pacing::LeakyBucket;
 use hardy_async::TaskPool;
 use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, TransferOutcome};
@@ -246,7 +247,7 @@ pub struct Driver {
     start_time: Instant,
     static_peers: HashMap<EngineId, SocketAddr>,
     allow_ip_migration_peers: HashSet<EngineId>,
-    dynamic_peers: VecDeque<EngineId>,
+    dynamic_peers: BoundedVecDeque<EngineId>,
     engine_to_addr: HashMap<EngineId, SocketAddr>,
     addr_to_engine: HashMap<SocketAddr, EngineId>,
     engine_to_node: HashMap<EngineId, NodeId>,
@@ -500,6 +501,7 @@ impl Driver {
                 }
             }
 
+            let max_dynamic_udp_peers = config.max_dynamic_udp_peers;
             let mut driver = Self {
                 config,
                 allow_unauthenticated_udp,
@@ -514,7 +516,7 @@ impl Driver {
                 start_time,
                 static_peers,
                 allow_ip_migration_peers,
-                dynamic_peers: VecDeque::new(),
+                dynamic_peers: BoundedVecDeque::new(max_dynamic_udp_peers),
                 engine_to_addr: HashMap::new(),
                 addr_to_engine: HashMap::new(),
                 engine_to_node: HashMap::new(),
@@ -568,6 +570,19 @@ impl Driver {
         self.total_green_bytes = self.total_green_bytes.saturating_sub(removed_bytes);
     }
 
+    /// Removes any tracking entries for `engine_id` from the bounded dynamic-peer queue while
+    /// preserving the FIFO order of all other entries.
+    fn remove_dynamic_peer_entry(&mut self, engine_id: EngineId) {
+        let remaining: Vec<EngineId> = self
+            .dynamic_peers
+            .drain(..)
+            .filter(|&id| id != engine_id)
+            .collect();
+        for id in remaining {
+            let _ = self.dynamic_peers.push_back_or_drop(id);
+        }
+    }
+
     /// Removes a dynamic UDP peer from local routing maps and returns its BPA `ClaAddress`
     /// for route withdrawal. Static peers are never evicted.
     fn evict_dynamic_peer(&mut self, evicted_id: EngineId) -> Option<ClaAddress> {
@@ -592,7 +607,6 @@ impl Driver {
             return;
         }
         let max_peer_map_entries = self.config.max_udp_peer_map_entries.max(1);
-        let max_dynamic_udp_peers = self.config.max_dynamic_udp_peers.max(1);
         let is_new_peer = !self.engine_to_addr.contains_key(&peer_engine);
         let mut evicted_addrs = Vec::new();
         if is_new_peer {
@@ -614,15 +628,11 @@ impl Driver {
                     }
                 }
             }
-            while self.dynamic_peers.len() >= max_dynamic_udp_peers {
-                let Some(evicted_id) = self.dynamic_peers.pop_front() else {
-                    break;
-                };
-                if let Some(cla_addr) = self.evict_dynamic_peer(evicted_id) {
-                    evicted_addrs.push(cla_addr);
-                }
+            if let Some(evicted_id) = self.dynamic_peers.push_back_evicting_oldest(peer_engine)
+                && let Some(cla_addr) = self.evict_dynamic_peer(evicted_id)
+            {
+                evicted_addrs.push(cla_addr);
             }
-            self.dynamic_peers.push_back(peer_engine);
         }
         if self.addr_to_engine.len() >= max_peer_map_entries
             && !self.addr_to_engine.contains_key(&peer_addr)
@@ -1406,7 +1416,7 @@ impl Driver {
                 node_id,
             } => {
                 self.static_peers.insert(engine_id, addr);
-                self.dynamic_peers.retain(|&id| id != engine_id);
+                self.remove_dynamic_peer_entry(engine_id);
                 self.engine_to_addr.insert(engine_id, addr);
                 self.addr_to_engine.insert(addr, engine_id);
                 if let Some(node) = node_id {
@@ -1417,7 +1427,7 @@ impl Driver {
             DriverCommand::UnregisterPeer { engine_id } => {
                 self.static_peers.remove(&engine_id);
                 self.allow_ip_migration_peers.remove(&engine_id);
-                self.dynamic_peers.retain(|&id| id != engine_id);
+                self.remove_dynamic_peer_entry(engine_id);
                 if let Some(addr) = self.engine_to_addr.remove(&engine_id) {
                     self.addr_to_engine.remove(&addr);
                 }
@@ -2237,6 +2247,7 @@ mod tests {
         let (_cmd_tx, cmd_rx) = mpsc::channel(4);
         let (tel_tx, _) = watch::channel(LtpDriverSnapshot::default());
         let cfg = Config::default();
+        let max_dynamic_udp_peers = cfg.max_dynamic_udp_peers;
         let mut driver = Driver {
             config: cfg,
             allow_unauthenticated_udp: false,
@@ -2251,7 +2262,7 @@ mod tests {
             start_time: Instant::now(),
             static_peers: HashMap::new(),
             allow_ip_migration_peers: HashSet::new(),
-            dynamic_peers: VecDeque::new(),
+            dynamic_peers: BoundedVecDeque::new(max_dynamic_udp_peers),
             engine_to_addr: HashMap::new(),
             addr_to_engine: HashMap::new(),
             engine_to_node: HashMap::new(),
@@ -2320,14 +2331,16 @@ mod tests {
         }
     }
 
-    fn make_test_driver(
+    fn make_test_driver_with_config(
+        config: Config,
         sink: Arc<dyn Sink>,
         allow_unauthenticated_udp: bool,
     ) -> (Driver, mpsc::Sender<DriverCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(4);
         let (tel_tx, _) = watch::channel(LtpDriverSnapshot::default());
+        let max_dynamic_udp_peers = config.max_dynamic_udp_peers;
         let driver = Driver {
-            config: Config::default(),
+            config,
             allow_unauthenticated_udp,
             allow_unidentified_rf: false,
             engine: Engine::new(EngineConfig::default()),
@@ -2340,7 +2353,7 @@ mod tests {
             start_time: Instant::now(),
             static_peers: HashMap::new(),
             allow_ip_migration_peers: HashSet::new(),
-            dynamic_peers: VecDeque::new(),
+            dynamic_peers: BoundedVecDeque::new(max_dynamic_udp_peers),
             engine_to_addr: HashMap::new(),
             addr_to_engine: HashMap::new(),
             engine_to_node: HashMap::new(),
@@ -2350,6 +2363,13 @@ mod tests {
             paused: false,
         };
         (driver, cmd_tx)
+    }
+
+    fn make_test_driver(
+        sink: Arc<dyn Sink>,
+        allow_unauthenticated_udp: bool,
+    ) -> (Driver, mpsc::Sender<DriverCommand>) {
+        make_test_driver_with_config(Config::default(), sink, allow_unauthenticated_udp)
     }
 
     fn test_peer_addr(subnet: u8, index: u16) -> SocketAddr {
@@ -2508,9 +2528,15 @@ mod tests {
             added: added.clone(),
             removed: removed.clone(),
         });
-        let (mut driver, _cmd_tx) = make_test_driver(sink, true);
-        driver.config.max_dynamic_udp_peers = 3;
-        driver.config.max_udp_peer_map_entries = 10;
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_dynamic_udp_peers: 3,
+                max_udp_peer_map_entries: 10,
+                ..Config::default()
+            },
+            sink,
+            true,
+        );
 
         for i in 1..=5u16 {
             driver.record_dynamic_udp_peer(EngineId(100 + u64::from(i)), test_peer_addr(5, i));
@@ -2533,9 +2559,15 @@ mod tests {
             added: added.clone(),
             removed: removed.clone(),
         });
-        let (mut driver, _cmd_tx) = make_test_driver(sink, true);
-        driver.config.max_udp_peer_map_entries = 4;
-        driver.config.max_dynamic_udp_peers = 4;
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_udp_peer_map_entries: 4,
+                max_dynamic_udp_peers: 4,
+                ..Config::default()
+            },
+            sink,
+            true,
+        );
 
         let static_1 = (EngineId(1), test_peer_addr(1, 1));
         let static_2 = (EngineId(2), test_peer_addr(1, 2));

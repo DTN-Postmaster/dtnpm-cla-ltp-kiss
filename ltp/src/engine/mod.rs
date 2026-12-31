@@ -1,11 +1,13 @@
 //! Sans-I/O LTP protocol engine (RFC 5326 §6, §7, §8).
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use bytes::Bytes;
 use thiserror::Error;
+
+use crate::bounded::{BoundedSet, BoundedVecDeque};
 
 use crate::segment::{
     Checkpoint, DataSegKind, DataSegment, ParseError, ReceptionClaim, ReportSegment, Segment,
@@ -87,12 +89,14 @@ pub enum Notice {
     },
 }
 
+const SESSION_HISTORY_CAPACITY: usize = 1024;
+
 fn next_nonzero_serial(cur: &mut u64) -> NonZeroU64 {
     *cur = cur.wrapping_add(1);
     if *cur == 0 {
         *cur = 1;
     }
-    NonZeroU64::new(*cur).expect("non zero")
+    NonZeroU64::new(*cur).unwrap_or(NonZeroU64::MIN)
 }
 
 fn peer_timeout_deadline_with(
@@ -133,17 +137,6 @@ fn update_peer_rtt_sample_with(
     );
 }
 
-fn push_outbound_bounded(
-    outbound: &mut VecDeque<(EngineId, Vec<u8>)>,
-    config: &EngineConfig,
-    peer: EngineId,
-    seg: Vec<u8>,
-) {
-    if outbound.len() < config.max_outbound_segments.max(1) {
-        outbound.push_back((peer, seg));
-    }
-}
-
 /// The sans-I/O LTP protocol engine.
 #[derive(Debug)]
 pub struct Engine {
@@ -153,11 +146,9 @@ pub struct Engine {
     recv_sessions: BTreeMap<SessionId, RecvSession>,
     total_red_bytes: usize,
     timer_table: TimerTable,
-    closed_recv_sessions: VecDeque<SessionId>,
-    closed_recv_sessions_set: BTreeSet<SessionId>,
-    cancelled_sessions: VecDeque<SessionId>,
-    cancelled_sessions_set: BTreeSet<SessionId>,
-    outbound: VecDeque<(EngineId, Vec<u8>)>,
+    closed_recv_sessions: BoundedSet<SessionId>,
+    cancelled_sessions: BoundedSet<SessionId>,
+    outbound: BoundedVecDeque<(EngineId, Vec<u8>)>,
     notices: VecDeque<Notice>,
     peer_timings: BTreeMap<EngineId, PeerTiming>,
 }
@@ -167,6 +158,7 @@ impl Engine {
     #[must_use]
     pub fn new(config: EngineConfig) -> Self {
         let initial_session = config.initial_session_number.max(1);
+        let max_outbound_segments = config.max_outbound_segments;
         Self {
             config,
             next_session_number: initial_session,
@@ -174,11 +166,9 @@ impl Engine {
             recv_sessions: BTreeMap::new(),
             total_red_bytes: 0,
             timer_table: TimerTable::new(),
-            closed_recv_sessions: VecDeque::new(),
-            closed_recv_sessions_set: BTreeSet::new(),
-            cancelled_sessions: VecDeque::new(),
-            cancelled_sessions_set: BTreeSet::new(),
-            outbound: VecDeque::new(),
+            closed_recv_sessions: BoundedSet::new(SESSION_HISTORY_CAPACITY),
+            cancelled_sessions: BoundedSet::new(SESSION_HISTORY_CAPACITY),
+            outbound: BoundedVecDeque::new(max_outbound_segments),
             notices: VecDeque::new(),
             peer_timings: BTreeMap::new(),
         }
@@ -207,7 +197,7 @@ impl Engine {
     }
 
     fn push_outbound(&mut self, peer: EngineId, seg: Vec<u8>) {
-        push_outbound_bounded(&mut self.outbound, &self.config, peer, seg);
+        let _ = self.outbound.push_back_or_drop((peer, seg));
     }
 
     /// Returns the timing parameters (RTT and ACK margin) for `peer`.
@@ -280,6 +270,32 @@ impl Engine {
         self.total_red_bytes
     }
 
+    /// Recomputes the aggregate red bytes buffered across all active receive sessions.
+    ///
+    /// Matches [`Self::total_red_bytes`] whenever engine accounting invariants hold.
+    #[must_use]
+    pub fn sum_recv_red_bytes(&self) -> usize {
+        self.recv_sessions
+            .values()
+            .fold(0usize, |acc, s| acc.saturating_add(s.buffered_red_bytes()))
+    }
+
+    /// Returns the number of encoded outbound segments currently queued awaiting transmission.
+    #[must_use]
+    pub fn outbound_len(&self) -> usize {
+        self.outbound.len()
+    }
+
+    /// Returns the maximum number of distinct report serials tracked in any active send session.
+    #[must_use]
+    pub fn max_active_report_serials_seen(&self) -> usize {
+        self.send_sessions
+            .values()
+            .map(|s| s.report_serials_seen.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Requests transmission of a client service data block (RFC 5326 §4.1).
     ///
     /// # Errors
@@ -322,7 +338,8 @@ impl Engine {
             red_len,
             0,
             now,
-        );
+        )
+        .with_max_report_serials_seen(self.config.max_report_serials_seen);
 
         let mtu = self.config.max_segment_payload_len.max(1);
         let mut offset = 0u64;
@@ -532,13 +549,13 @@ impl Engine {
         ds: DataSegment<'_>,
         now: u64,
     ) {
-        if self.closed_recv_sessions_set.contains(&session_id) {
+        if self.closed_recv_sessions.contains(&session_id) {
             // Already delivered. If this is a retransmitted checkpoint, re-emit an RS to silence the sender.
             if let Some(cp) = ds.kind.checkpoint() {
                 let cp_serial = cp.serial.get();
                 let upper_bound = ds.offset.saturating_add(ds.data.len() as u64).max(1);
                 let report_seg = ReportSegment {
-                    report_serial: NonZeroU64::new(1).expect("non zero"),
+                    report_serial: NonZeroU64::MIN,
                     checkpoint_serial: cp_serial,
                     upper_bound,
                     lower_bound: 0,
@@ -559,7 +576,7 @@ impl Engine {
         }
 
         // Cancel isolation (RFC 5326 §6.16): discard segments for cancelled sessions
-        if self.cancelled_sessions_set.contains(&session_id) {
+        if self.cancelled_sessions.contains(&session_id) {
             return;
         }
 
@@ -672,12 +689,9 @@ impl Engine {
                                 trailer_ext: Vec::new(),
                                 body: SegmentBody::Report(rec.report.clone()),
                             };
-                            push_outbound_bounded(
-                                &mut self.outbound,
-                                &self.config,
-                                from,
-                                wire_seg.encode_to_vec(),
-                            );
+                            let _ = self
+                                .outbound
+                                .push_back_or_drop((from, wire_seg.encode_to_vec()));
                             let deadline = peer_timeout_deadline_with(
                                 &self.peer_timings,
                                 &self.config,
@@ -702,10 +716,10 @@ impl Engine {
 
                     if all_runs.is_empty() {
                         // Valid report with 0 claims (RFC 5326 §3.2.2)
-                        let report_serial =
-                            next_nonzero_serial(&mut session.last_report_serial).get();
+                        let report_serial = next_nonzero_serial(&mut session.last_report_serial);
+                        let report_serial_u64 = report_serial.get();
                         let report_seg = ReportSegment {
-                            report_serial: NonZeroU64::new(report_serial).expect("non zero"),
+                            report_serial,
                             checkpoint_serial: cp_serial,
                             upper_bound,
                             lower_bound: 0,
@@ -719,12 +733,9 @@ impl Engine {
                             body: SegmentBody::Report(report_seg.clone()),
                         };
 
-                        push_outbound_bounded(
-                            &mut self.outbound,
-                            &self.config,
-                            from,
-                            wire_seg.encode_to_vec(),
-                        );
+                        let _ = self
+                            .outbound
+                            .push_back_or_drop((from, wire_seg.encode_to_vec()));
 
                         let record = ReportRecord {
                             report: report_seg,
@@ -732,15 +743,15 @@ impl Engine {
                             acked: false,
                             transmitted_at: now,
                         };
-                        session.reports.insert(report_serial, record);
+                        session.reports.insert(report_serial_u64, record);
                         session
                             .cp_serials_answered
-                            .insert(cp_serial, alloc::vec![report_serial]);
+                            .insert(cp_serial, alloc::vec![report_serial_u64]);
 
                         let deadline =
                             peer_timeout_deadline_with(&self.peer_timings, &self.config, from, now);
                         self.timer_table
-                            .set(TimerKey::report(session_id, report_serial), deadline);
+                            .set(TimerKey::report(session_id, report_serial_u64), deadline);
                     } else {
                         let chunks: Vec<_> = all_runs.chunks(max_claims).collect();
                         let num_chunks = chunks.len();
@@ -758,19 +769,20 @@ impl Engine {
                                 return;
                             }
 
-                            let rs_serial =
-                                next_nonzero_serial(&mut session.last_report_serial).get();
-                            rs_serials.push(rs_serial);
-
-                            let lower_bound = if chunk_idx == 0 {
-                                0
-                            } else {
-                                chunk.first().expect("non-empty").start
+                            let (Some(first_run), Some(last_run)) = (chunk.first(), chunk.last())
+                            else {
+                                continue;
                             };
+
+                            let rs_serial = next_nonzero_serial(&mut session.last_report_serial);
+                            let rs_serial_u64 = rs_serial.get();
+                            rs_serials.push(rs_serial_u64);
+
+                            let lower_bound = if chunk_idx == 0 { 0 } else { first_run.start };
                             let chunk_upper = if chunk_idx + 1 == num_chunks {
                                 upper_bound
                             } else {
-                                chunk.last().expect("non-empty").end
+                                last_run.end
                             };
 
                             let claims: Vec<_> = chunk
@@ -782,7 +794,7 @@ impl Engine {
                                 .collect();
 
                             let report_seg = ReportSegment {
-                                report_serial: NonZeroU64::new(rs_serial).expect("non zero"),
+                                report_serial: rs_serial,
                                 checkpoint_serial: cp_serial,
                                 upper_bound: chunk_upper,
                                 lower_bound,
@@ -796,12 +808,9 @@ impl Engine {
                                 body: SegmentBody::Report(report_seg.clone()),
                             };
 
-                            push_outbound_bounded(
-                                &mut self.outbound,
-                                &self.config,
-                                from,
-                                wire_seg.encode_to_vec(),
-                            );
+                            let _ = self
+                                .outbound
+                                .push_back_or_drop((from, wire_seg.encode_to_vec()));
 
                             let record = ReportRecord {
                                 report: report_seg,
@@ -809,7 +818,7 @@ impl Engine {
                                 acked: false,
                                 transmitted_at: now,
                             };
-                            session.reports.insert(rs_serial, record);
+                            session.reports.insert(rs_serial_u64, record);
 
                             let deadline = peer_timeout_deadline_with(
                                 &self.peer_timings,
@@ -818,7 +827,7 @@ impl Engine {
                                 now,
                             );
                             self.timer_table
-                                .set(TimerKey::report(session_id, rs_serial), deadline);
+                                .set(TimerKey::report(session_id, rs_serial_u64), deadline);
                         }
                         session.cp_serials_answered.insert(cp_serial, rs_serials);
                     }
@@ -861,14 +870,7 @@ impl Engine {
     }
 
     fn record_cancelled(&mut self, session_id: SessionId) {
-        if self.cancelled_sessions_set.insert(session_id) {
-            self.cancelled_sessions.push_back(session_id);
-            if self.cancelled_sessions.len() > 1024
-                && let Some(old) = self.cancelled_sessions.pop_front()
-            {
-                self.cancelled_sessions_set.remove(&old);
-            }
-        }
+        let _ = self.cancelled_sessions.insert_evicting(session_id);
     }
 
     fn initiate_cancel_receiver(
@@ -969,14 +971,14 @@ impl Engine {
             .cancel(&TimerKey::checkpoint(session_id, rs.checkpoint_serial));
 
         let report_serial = rs.report_serial.get();
-        if session.report_serials_seen.contains(&report_serial) {
-            return; // Deduplicate
+        match session.report_serials_seen.try_insert(report_serial) {
+            Ok(false) => return, // Deduplicate
+            Err(_) => {
+                self.initiate_cancel_sender(session_id, CancelReason::RxmtCycExc, now);
+                return;
+            }
+            Ok(true) => {}
         }
-        if session.report_serials_seen.len() >= self.config.max_report_serials_seen.max(1) {
-            self.initiate_cancel_sender(session_id, CancelReason::RxmtCycExc, now);
-            return;
-        }
-        session.report_serials_seen.insert(report_serial);
 
         session.last_activity = now;
         let inact = self.config.session_inactivity_timeout_micros;
@@ -1092,12 +1094,7 @@ impl Engine {
                         }),
                     };
 
-                    push_outbound_bounded(
-                        &mut self.outbound,
-                        &self.config,
-                        from,
-                        seg.encode_to_vec(),
-                    );
+                    let _ = self.outbound.push_back_or_drop((from, seg.encode_to_vec()));
 
                     if let Some(record) = cp_rec {
                         session.checkpoints.insert(record.serial.get(), record);
@@ -1161,7 +1158,7 @@ impl Engine {
                         data: &session.block[start_idx..end_idx],
                     }),
                 };
-                push_outbound_bounded(&mut self.outbound, &self.config, from, seg.encode_to_vec());
+                let _ = self.outbound.push_back_or_drop((from, seg.encode_to_vec()));
                 session.checkpoints.insert(record.serial.get(), record);
                 let deadline =
                     peer_timeout_deadline_with(&self.peer_timings, &self.config, session.peer, now);
@@ -1224,14 +1221,7 @@ impl Engine {
                 if session.reported_coverage.covers(&(0..red_len)) {
                     self.remove_recv_session(&session_id);
                     self.timer_table.cancel_session(session_id);
-                    if self.closed_recv_sessions_set.insert(session_id) {
-                        self.closed_recv_sessions.push_back(session_id);
-                        if self.closed_recv_sessions.len() > 1024
-                            && let Some(old) = self.closed_recv_sessions.pop_front()
-                        {
-                            self.closed_recv_sessions_set.remove(&old);
-                        }
-                    }
+                    let _ = self.closed_recv_sessions.insert_evicting(session_id);
                 }
             }
         }
@@ -1419,12 +1409,9 @@ impl Engine {
                 }),
             };
 
-            push_outbound_bounded(
-                &mut self.outbound,
-                &self.config,
-                session.peer,
-                seg.encode_to_vec(),
-            );
+            let _ = self
+                .outbound
+                .push_back_or_drop((session.peer, seg.encode_to_vec()));
 
             let deadline =
                 peer_timeout_deadline_with(&self.peer_timings, &self.config, session.peer, now);
@@ -1459,12 +1446,9 @@ impl Engine {
                 body: SegmentBody::Report(rec.report.clone()),
             };
 
-            push_outbound_bounded(
-                &mut self.outbound,
-                &self.config,
-                session.peer,
-                seg.encode_to_vec(),
-            );
+            let _ = self
+                .outbound
+                .push_back_or_drop((session.peer, seg.encode_to_vec()));
 
             let deadline =
                 peer_timeout_deadline_with(&self.peer_timings, &self.config, session.peer, now);
@@ -1490,12 +1474,9 @@ impl Engine {
                             reason: session.cancel_reason.unwrap_or(CancelReason::Rlexc),
                         },
                     };
-                    push_outbound_bounded(
-                        &mut self.outbound,
-                        &self.config,
-                        session.peer,
-                        cs.encode_to_vec(),
-                    );
+                    let _ = self
+                        .outbound
+                        .push_back_or_drop((session.peer, cs.encode_to_vec()));
                     let deadline = peer_timeout_deadline_with(
                         &self.peer_timings,
                         &self.config,
@@ -1521,12 +1502,9 @@ impl Engine {
                         reason: session.cancel_reason.unwrap_or(CancelReason::Rlexc),
                     },
                 };
-                push_outbound_bounded(
-                    &mut self.outbound,
-                    &self.config,
-                    session.peer,
-                    cr.encode_to_vec(),
-                );
+                let _ = self
+                    .outbound
+                    .push_back_or_drop((session.peer, cr.encode_to_vec()));
                 let deadline =
                     peer_timeout_deadline_with(&self.peer_timings, &self.config, session.peer, now);
                 self.timer_table
