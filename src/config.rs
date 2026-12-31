@@ -52,6 +52,67 @@ const fn default_session_block_size() -> u64 {
     crate::session_store::DEFAULT_SESSION_BLOCK_SIZE
 }
 
+/// Default maximum LTP block / red-buffer size in octets (64 MiB).
+pub const DEFAULT_MAX_BLOCK_SIZE: u64 = 64 * 1024 * 1024;
+/// Default global cap on buffered red bytes across all receive sessions (64 MiB).
+pub const DEFAULT_MAX_TOTAL_RED_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum concurrent active receive sessions.
+pub const DEFAULT_MAX_RECV_SESSIONS: usize = 1024;
+/// Default maximum distinct report serials tracked per send session.
+pub const DEFAULT_MAX_REPORT_SERIALS_SEEN: usize = 256;
+/// Default maximum queued outbound segments awaiting transmission.
+pub const DEFAULT_MAX_OUTBOUND_SEGMENTS: usize = 4096;
+/// Default maximum concurrent Green multi-segment reassemblies.
+pub const DEFAULT_MAX_GREEN_REASSEMBLIES: usize = 64;
+/// Default maximum Green bundle size in octets (16 MiB).
+pub const DEFAULT_MAX_GREEN_BUNDLE_SIZE: usize = 16 * 1024 * 1024;
+/// Default global cap on buffered Green reassembly bytes (32 MiB).
+pub const DEFAULT_MAX_TOTAL_GREEN_BYTES: usize = 32 * 1024 * 1024;
+/// Default maximum dynamic UDP peers retained when unauthenticated UDP is enabled.
+pub const DEFAULT_MAX_DYNAMIC_UDP_PEERS: usize = 256;
+/// Default maximum UDP peer address map entries.
+pub const DEFAULT_MAX_UDP_PEER_MAP_ENTRIES: usize = 1024;
+
+const fn default_max_block_size() -> u64 {
+    DEFAULT_MAX_BLOCK_SIZE
+}
+
+const fn default_max_total_red_bytes() -> usize {
+    DEFAULT_MAX_TOTAL_RED_BYTES
+}
+
+const fn default_max_recv_sessions() -> usize {
+    DEFAULT_MAX_RECV_SESSIONS
+}
+
+const fn default_max_report_serials_seen() -> usize {
+    DEFAULT_MAX_REPORT_SERIALS_SEEN
+}
+
+const fn default_max_outbound_segments() -> usize {
+    DEFAULT_MAX_OUTBOUND_SEGMENTS
+}
+
+const fn default_max_green_reassemblies() -> usize {
+    DEFAULT_MAX_GREEN_REASSEMBLIES
+}
+
+const fn default_max_green_bundle_size() -> usize {
+    DEFAULT_MAX_GREEN_BUNDLE_SIZE
+}
+
+const fn default_max_total_green_bytes() -> usize {
+    DEFAULT_MAX_TOTAL_GREEN_BYTES
+}
+
+const fn default_max_dynamic_udp_peers() -> usize {
+    DEFAULT_MAX_DYNAMIC_UDP_PEERS
+}
+
+const fn default_max_udp_peer_map_entries() -> usize {
+    DEFAULT_MAX_UDP_PEER_MAP_ENTRIES
+}
+
 /// Turnaround pacing mode when operating over a half-duplex (simplex) radio channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -351,6 +412,36 @@ pub struct Config {
     /// Optional minimum starting session number floor (must be >= 1).
     #[cfg_attr(feature = "serde", serde(default))]
     pub initial_session_number: Option<u64>,
+    /// Maximum allowed LTP block / red-buffer size in octets (default 64 MiB).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_block_size"))]
+    pub max_block_size: u64,
+    /// Maximum aggregate red bytes buffered across all receive sessions (default 64 MiB).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_total_red_bytes"))]
+    pub max_total_red_bytes: usize,
+    /// Maximum concurrent active receive sessions (default 1024).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_recv_sessions"))]
+    pub max_recv_sessions: usize,
+    /// Maximum distinct report serials tracked per send session (default 256).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_report_serials_seen"))]
+    pub max_report_serials_seen: usize,
+    /// Maximum queued outbound encoded segments awaiting transmission (default 4096).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_outbound_segments"))]
+    pub max_outbound_segments: usize,
+    /// Maximum concurrent Green multi-segment reassemblies (default 64).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_green_reassemblies"))]
+    pub max_green_reassemblies: usize,
+    /// Maximum Green bundle size in octets (default 16 MiB).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_green_bundle_size"))]
+    pub max_green_bundle_size: usize,
+    /// Maximum aggregate Green reassembly bytes buffered across all sessions (default 32 MiB).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_total_green_bytes"))]
+    pub max_total_green_bytes: usize,
+    /// Maximum dynamic UDP peers retained when unauthenticated UDP is enabled (default 256).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_dynamic_udp_peers"))]
+    pub max_dynamic_udp_peers: usize,
+    /// Maximum UDP peer address map entries (default 1024).
+    #[cfg_attr(feature = "serde", serde(default = "default_max_udp_peer_map_entries"))]
+    pub max_udp_peer_map_entries: usize,
 }
 
 impl Default for Config {
@@ -369,6 +460,16 @@ impl Default for Config {
             session_state_dir: None,
             session_block_size: default_session_block_size(),
             initial_session_number: None,
+            max_block_size: default_max_block_size(),
+            max_total_red_bytes: default_max_total_red_bytes(),
+            max_recv_sessions: default_max_recv_sessions(),
+            max_report_serials_seen: default_max_report_serials_seen(),
+            max_outbound_segments: default_max_outbound_segments(),
+            max_green_reassemblies: default_max_green_reassemblies(),
+            max_green_bundle_size: default_max_green_bundle_size(),
+            max_total_green_bytes: default_max_total_green_bytes(),
+            max_dynamic_udp_peers: default_max_dynamic_udp_peers(),
+            max_udp_peer_map_entries: default_max_udp_peer_map_entries(),
         }
     }
 }
@@ -447,5 +548,137 @@ initial-session-number: 9001
         );
         assert_eq!(cfg_custom.session_block_size, 250);
         assert_eq!(cfg_custom.initial_session_number, Some(9001));
+    }
+
+    #[test]
+    fn test_serde_config_resource_bounds_yaml_and_toml() {
+        let minimal_yaml = "engine-id: 1\n";
+        let cfg_default: Config = yaml_serde::from_str(minimal_yaml).unwrap();
+        assert_eq!(cfg_default.max_block_size, DEFAULT_MAX_BLOCK_SIZE);
+        assert_eq!(cfg_default.max_total_red_bytes, DEFAULT_MAX_TOTAL_RED_BYTES);
+        assert_eq!(cfg_default.max_recv_sessions, DEFAULT_MAX_RECV_SESSIONS);
+        assert_eq!(
+            cfg_default.max_report_serials_seen,
+            DEFAULT_MAX_REPORT_SERIALS_SEEN
+        );
+        assert_eq!(
+            cfg_default.max_outbound_segments,
+            DEFAULT_MAX_OUTBOUND_SEGMENTS
+        );
+        assert_eq!(
+            cfg_default.max_green_reassemblies,
+            DEFAULT_MAX_GREEN_REASSEMBLIES
+        );
+        assert_eq!(
+            cfg_default.max_green_bundle_size,
+            DEFAULT_MAX_GREEN_BUNDLE_SIZE
+        );
+        assert_eq!(
+            cfg_default.max_total_green_bytes,
+            DEFAULT_MAX_TOTAL_GREEN_BYTES
+        );
+        assert_eq!(
+            cfg_default.max_dynamic_udp_peers,
+            DEFAULT_MAX_DYNAMIC_UDP_PEERS
+        );
+        assert_eq!(
+            cfg_default.max_udp_peer_map_entries,
+            DEFAULT_MAX_UDP_PEER_MAP_ENTRIES
+        );
+
+        let custom_yaml = r#"
+engine-id: 9
+max-block-size: 1048576
+max-total-red-bytes: 2097152
+max-recv-sessions: 128
+max-report-serials-seen: 64
+max-outbound-segments: 512
+max-green-reassemblies: 16
+max-green-bundle-size: 262144
+max-total-green-bytes: 524288
+max-dynamic-udp-peers: 32
+max-udp-peer-map-entries: 128
+"#;
+        let cfg_custom: Config = yaml_serde::from_str(custom_yaml).unwrap();
+        assert_eq!(cfg_custom.engine_id, EngineId(9));
+        assert_eq!(cfg_custom.max_block_size, 1_048_576);
+        assert_eq!(cfg_custom.max_total_red_bytes, 2_097_152);
+        assert_eq!(cfg_custom.max_recv_sessions, 128);
+        assert_eq!(cfg_custom.max_report_serials_seen, 64);
+        assert_eq!(cfg_custom.max_outbound_segments, 512);
+        assert_eq!(cfg_custom.max_green_reassemblies, 16);
+        assert_eq!(cfg_custom.max_green_bundle_size, 262_144);
+        assert_eq!(cfg_custom.max_total_green_bytes, 524_288);
+        assert_eq!(cfg_custom.max_dynamic_udp_peers, 32);
+        assert_eq!(cfg_custom.max_udp_peer_map_entries, 128);
+
+        #[cfg(feature = "cli")]
+        {
+            let minimal_toml = "engine-id = 2\n";
+            let cfg_toml_default: Config = toml::from_str(minimal_toml).unwrap();
+            assert_eq!(cfg_toml_default.max_block_size, DEFAULT_MAX_BLOCK_SIZE);
+            assert_eq!(
+                cfg_toml_default.max_total_red_bytes,
+                DEFAULT_MAX_TOTAL_RED_BYTES
+            );
+            assert_eq!(
+                cfg_toml_default.max_recv_sessions,
+                DEFAULT_MAX_RECV_SESSIONS
+            );
+            assert_eq!(
+                cfg_toml_default.max_report_serials_seen,
+                DEFAULT_MAX_REPORT_SERIALS_SEEN
+            );
+            assert_eq!(
+                cfg_toml_default.max_outbound_segments,
+                DEFAULT_MAX_OUTBOUND_SEGMENTS
+            );
+            assert_eq!(
+                cfg_toml_default.max_green_reassemblies,
+                DEFAULT_MAX_GREEN_REASSEMBLIES
+            );
+            assert_eq!(
+                cfg_toml_default.max_green_bundle_size,
+                DEFAULT_MAX_GREEN_BUNDLE_SIZE
+            );
+            assert_eq!(
+                cfg_toml_default.max_total_green_bytes,
+                DEFAULT_MAX_TOTAL_GREEN_BYTES
+            );
+            assert_eq!(
+                cfg_toml_default.max_dynamic_udp_peers,
+                DEFAULT_MAX_DYNAMIC_UDP_PEERS
+            );
+            assert_eq!(
+                cfg_toml_default.max_udp_peer_map_entries,
+                DEFAULT_MAX_UDP_PEER_MAP_ENTRIES
+            );
+
+            let custom_toml = r#"
+engine-id = 11
+max-block-size = 4096
+max-total-red-bytes = 8192
+max-recv-sessions = 32
+max-report-serials-seen = 16
+max-outbound-segments = 64
+max-green-reassemblies = 8
+max-green-bundle-size = 2048
+max-total-green-bytes = 4096
+max-dynamic-udp-peers = 4
+max-udp-peer-map-entries = 16
+"#;
+            let cfg_toml_custom: Config = toml::from_str(custom_toml).unwrap();
+            assert_eq!(cfg_toml_custom.engine_id, EngineId(11));
+            assert_eq!(cfg_toml_custom.max_block_size, 4096);
+            assert_eq!(cfg_toml_custom.max_total_red_bytes, 8192);
+            assert_eq!(cfg_toml_custom.max_recv_sessions, 32);
+            assert_eq!(cfg_toml_custom.max_report_serials_seen, 16);
+            assert_eq!(cfg_toml_custom.max_outbound_segments, 64);
+            assert_eq!(cfg_toml_custom.max_green_reassemblies, 8);
+            assert_eq!(cfg_toml_custom.max_green_bundle_size, 2048);
+            assert_eq!(cfg_toml_custom.max_total_green_bytes, 4096);
+            assert_eq!(cfg_toml_custom.max_dynamic_udp_peers, 4);
+            assert_eq!(cfg_toml_custom.max_udp_peer_map_entries, 16);
+        }
     }
 }

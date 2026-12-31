@@ -193,8 +193,36 @@ impl RecvSession {
         }
     }
 
+    /// Returns the total number of red payload bytes currently buffered in this session
+    /// (contiguous reassembly buffer plus out-of-order sparse chunks).
+    #[must_use]
+    pub fn buffered_red_bytes(&self) -> usize {
+        self.red_buf.len().saturating_add(self.total_received_bytes)
+    }
+
+    /// Clears all buffered red data (contiguous and sparse) and returns the number of freed bytes.
+    pub fn clear_red_buffers(&mut self) -> usize {
+        let freed = self.buffered_red_bytes();
+        self.red_buf.clear();
+        self.sparse_red.clear();
+        self.total_received_bytes = 0;
+        freed
+    }
+
     /// Stores a red data segment into the reassembly buffer with sparse out-of-order storage.
     pub fn insert_red(&mut self, offset: u64, data: &[u8], max_block_size: u64) -> bool {
+        self.insert_red_with_budget(offset, data, max_block_size, usize::MAX)
+    }
+
+    /// Stores a red data segment into the reassembly buffer while enforcing both `max_block_size`
+    /// and a per-call additional byte budget (`max_additional_bytes`) for global memory caps.
+    pub fn insert_red_with_budget(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        max_block_size: u64,
+        max_additional_bytes: usize,
+    ) -> bool {
         let Some(end) = offset.checked_add(data.len() as u64) else {
             return false;
         };
@@ -212,13 +240,35 @@ impl RecvSession {
             return false;
         };
 
-        self.max_red_end = self.max_red_end.max(end);
-
         if data.is_empty() {
+            self.max_red_end = self.max_red_end.max(end);
             return true;
         }
 
         if start_idx <= self.red_buf.len() {
+            // Compute exact net byte increase after draining any newly adjacent sparse chunks.
+            let mut new_red_len = self.red_buf.len().max(end_idx);
+            let mut drained_sparse = 0usize;
+            for (&sp_offset, sp_bytes) in &self.sparse_red {
+                let Ok(sp_start) = usize::try_from(sp_offset) else {
+                    break;
+                };
+                if sp_start <= new_red_len {
+                    drained_sparse = drained_sparse.saturating_add(sp_bytes.len());
+                    new_red_len = new_red_len.max(sp_start.saturating_add(sp_bytes.len()));
+                } else {
+                    break;
+                }
+            }
+            let old_buffered = self.buffered_red_bytes();
+            let new_buffered = new_red_len
+                .saturating_add(self.total_received_bytes.saturating_sub(drained_sparse));
+            if new_buffered.saturating_sub(old_buffered) > max_additional_bytes {
+                return false;
+            }
+
+            self.max_red_end = self.max_red_end.max(end);
+
             // Contiguous or partially overlapping with existing buffer
             if end_idx > self.red_buf.len() {
                 self.red_buf.resize(end_idx, 0);
@@ -281,9 +331,14 @@ impl RecvSession {
                 return false;
             };
             let new_bytes = merged_len.saturating_sub(existing_bytes);
-            if self.total_received_bytes.saturating_add(new_bytes) > (max_block_size as usize) {
+            if new_bytes > max_additional_bytes
+                || usize::try_from(max_block_size)
+                    .is_ok_and(|cap| self.total_received_bytes.saturating_add(new_bytes) > cap)
+            {
                 return false;
             }
+
+            self.max_red_end = self.max_red_end.max(end);
 
             let new_chunk = if overlapping_keys.is_empty() {
                 Bytes::copy_from_slice(data)

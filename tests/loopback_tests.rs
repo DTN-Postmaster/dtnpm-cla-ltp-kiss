@@ -3716,3 +3716,303 @@ async fn test_udp_cla_sender_restart_delivers_first_bundle_to_live_receiver() {
 
     cla_2.unregister().await;
 }
+
+#[tokio::test]
+async fn test_forward_enforces_config_max_block_size_before_buffering_stream() {
+    struct PanickingReceiver;
+
+    #[async_trait]
+    impl Receiver<Segment> for PanickingReceiver {
+        async fn recv(&mut self) -> Result<Segment, hardy_bpa::stream::RecvError> {
+            panic!("stream must not be read when total_len exceeds effective max_block_size cap");
+        }
+    }
+
+    let (disp_tx, _) = mpsc::channel(16);
+    let (outc_tx, _) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        max_block_size: 1024,
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    assert_eq!(
+        cla.cla_init().max_bundle_size,
+        NonZeroU64::new(1024),
+        "cla_init must advertise configured max_block_size as max_bundle_size"
+    );
+
+    cla.register_peer(EngineId(2), "127.0.0.1:9999".parse().unwrap(), None)
+        .await
+        .unwrap();
+    // Register with max_bundle_size = None (BPA imposes no extra cap).
+    cla.on_register(sink, &[], None).await;
+
+    let bundle_id = create_test_bundle_id("oversized-no-read");
+    let mut rx = PanickingReceiver;
+    let res = cla
+        .forward(
+            None,
+            &engine_id_to_cla_address(EngineId(2)),
+            &bundle_id,
+            2048,
+            &mut rx,
+        )
+        .await;
+
+    match res {
+        Err(hardy_bpa::cla::Error::PayloadTooLarge { size, max }) => {
+            assert_eq!(size, 2048);
+            assert_eq!(max, 1024);
+        }
+        Err(other) => panic!("expected PayloadTooLarge {{ size: 2048, max: 1024 }}, got {other:?}"),
+        Ok(_) => panic!("expected PayloadTooLarge {{ size: 2048, max: 1024 }}, got Ok(_)"),
+    }
+
+    cla.unregister().await;
+}
+
+#[tokio::test]
+async fn test_truncated_udp_datagram_does_not_overwrite_static_peer_route() {
+    let (disp_tx, _disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let legit_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let legit_addr = legit_socket.local_addr().unwrap();
+    let attacker_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_millis(200),
+        ack_margin: Duration::from_millis(100),
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(legit_addr),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+    let cla_addr = cla.local_addr().await.unwrap();
+
+    // Send a truncated LTP datagram (header + originator=2 + session=1, missing body) from a
+    // second local port. Because parsing fails, it must NOT hijack engine_to_addr[EngineId(2)].
+    attacker_socket
+        .send_to(&[0x00, 0x02, 0x01], cla_addr)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Forward an outbound bundle to EngineId(2); it must still route to legit_socket, not attacker_socket.
+    let payload = b"legitimate-destination-check";
+    let bundle_id = create_test_bundle_id("route-check");
+    let mut stream = Bytes::from_static(payload);
+    let res = cla
+        .forward(
+            Some(1), // Green: single segment, no ack needed
+            &engine_id_to_cla_address(EngineId(2)),
+            &bundle_id,
+            payload.len() as u64,
+            &mut stream,
+        )
+        .await
+        .expect("forward must succeed");
+    assert!(matches!(res, ForwardBundleResult::Accepted));
+
+    let mut legit_buf = [0u8; 2048];
+    let mut attacker_buf = [0u8; 2048];
+
+    tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(2), legit_socket.recv_from(&mut legit_buf)) => {
+            let (n, _) = res.expect("timed out waiting for outbound traffic at legitimate peer").unwrap();
+            assert!(n > 0);
+        }
+        res = attacker_socket.recv_from(&mut attacker_buf) => {
+            let (n, _) = res.unwrap();
+            panic!("outbound traffic for EngineId(2) was hijacked to attacker socket ({n} bytes)!");
+        }
+    }
+
+    cla.unregister().await;
+}
+
+#[tokio::test]
+async fn test_kiss_tcp_rejects_unknown_engine_id_by_default() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+
+    let (disp_tx, mut disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp(server_addr, 0),
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_millis(50),
+        ack_margin: Duration::from_millis(25),
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(server_addr),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg); // allow_unidentified_rf defaults to false
+    cla.on_register(sink, &[], None).await;
+
+    let (mut server_stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("KISS client must connect")
+        .unwrap();
+
+    // 1. Send a valid segment from unconfigured EngineId(999) first.
+    let unknown_seg = LtpSegment {
+        session: SessionId {
+            originator: EngineId(999),
+            number: 1,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"UNIDENTIFIED-RF-PAYLOAD",
+        }),
+    };
+    // 2. Immediately follow with a valid segment from configured EngineId(2) on the same TCP stream.
+    let known_seg = LtpSegment {
+        session: SessionId {
+            originator: EngineId(2),
+            number: 2,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"KNOWN-PEER-PAYLOAD",
+        }),
+    };
+
+    let mut wire = Vec::new();
+    encode_frame(
+        0,
+        KissCommand::Data,
+        &unknown_seg.encode_to_vec(),
+        &mut wire,
+    );
+    encode_frame(0, KissCommand::Data, &known_seg.encode_to_vec(), &mut wire);
+    server_stream.write_all(&wire).await.unwrap();
+    server_stream.flush().await.unwrap();
+
+    let (_node, peer_addr, payload) = tokio::time::timeout(Duration::from_secs(2), disp_rx.recv())
+        .await
+        .expect("known peer bundle must be delivered")
+        .expect("dispatch channel open");
+
+    assert_eq!(
+        peer_addr,
+        Some(engine_id_to_cla_address(EngineId(2))),
+        "unconfigured EngineId(999) must be rejected; first dispatched bundle must come from EngineId(2)"
+    );
+    assert_eq!(payload.as_ref(), b"KNOWN-PEER-PAYLOAD");
+
+    // Ensure no late dispatch for EngineId(999) arrives.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), disp_rx.recv())
+            .await
+            .is_err(),
+        "EngineId(999) payload must never be delivered to Sink::dispatch"
+    );
+
+    cla.unregister().await;
+}
+
+#[tokio::test]
+async fn test_kiss_tcp_accepts_unknown_engine_id_when_allow_unidentified_rf_enabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+
+    let (disp_tx, mut disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp(server_addr, 0),
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_millis(50),
+        ack_margin: Duration::from_millis(25),
+        peers: Vec::new(),
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg).with_allow_unidentified_rf(true);
+    cla.on_register(sink, &[], None).await;
+
+    let (mut server_stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("KISS client must connect")
+        .unwrap();
+
+    let unknown_seg = LtpSegment {
+        session: SessionId {
+            originator: EngineId(999),
+            number: 7,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"UNIDENTIFIED-RF-OPT-IN",
+        }),
+    };
+    let mut wire = Vec::new();
+    encode_frame(
+        0,
+        KissCommand::Data,
+        &unknown_seg.encode_to_vec(),
+        &mut wire,
+    );
+    server_stream.write_all(&wire).await.unwrap();
+    server_stream.flush().await.unwrap();
+
+    let (_node, peer_addr, payload) = tokio::time::timeout(Duration::from_secs(2), disp_rx.recv())
+        .await
+        .expect("EngineId(999) bundle must be delivered when allow_unidentified_rf is true")
+        .expect("dispatch channel open");
+
+    assert_eq!(peer_addr, Some(engine_id_to_cla_address(EngineId(999))));
+    assert_eq!(payload.as_ref(), b"UNIDENTIFIED-RF-OPT-IN");
+
+    cla.unregister().await;
+}

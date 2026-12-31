@@ -31,6 +31,7 @@ fn advance_nonzero(base: u64, delta: u64) -> u64 {
 }
 
 /// Ensures `dir` exists, using `0o700` permissions on Unix when creating new directories.
+/// Emits a warning on Unix if an existing directory has group/world permissions (`mode & 0o077 != 0`).
 fn ensure_state_dir(dir: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -39,17 +40,86 @@ fn ensure_state_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir)
+    builder.create(dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(dir)?;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %dir.display(),
+                mode = format_args!("{:04o}", mode & 0o7777),
+                "LTP session state directory has overly permissive permissions (expected 0700)"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_nofollow_symlink_error(err: &io::Error) -> bool {
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    #[cfg(target_os = "freebsd")]
+    if err.raw_os_error() == Some(libc::EMLINK) {
+        return true;
+    }
+    #[cfg(target_os = "netbsd")]
+    if err.raw_os_error() == Some(libc::EFTYPE) {
+        return true;
+    }
+    false
 }
 
 /// Reads and parses a persisted `u64` session counter without following symlinks or
 /// allocating unbounded memory. Returns `Ok(None)` if the file does not exist.
 fn read_state_u64(path: &Path) -> io::Result<Option<u64>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        match opts.open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) if is_nofollow_symlink_error(&err) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "LTP session state path {} is a symbolic link",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
     };
+
+    #[cfg(not(unix))]
+    let file = {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "LTP session state path {} is not a regular file",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -60,7 +130,6 @@ fn read_state_u64(path: &Path) -> io::Result<Option<u64>> {
         ));
     }
 
-    let file = std::fs::File::open(path)?;
     let mut buf = Vec::with_capacity(32);
     file.take(MAX_STATE_FILE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_STATE_FILE_BYTES {
@@ -605,5 +674,83 @@ mod tests {
         let err = SessionCounterStore::open(Some(dir.path()), EngineId(12), 10, None)
             .expect_err("symlink state file must be rejected");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rejects_fifo_state_file_without_blocking() {
+        let dir = TempDir::new("fifo");
+        let fifo = dir.path().join("ltp_session_engine_13.state");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let dir_path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = SessionCounterStore::open(Some(&dir_path), EngineId(13), 10, None);
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("SessionCounterStore::open must not block on a FIFO");
+        let err = res.expect_err("FIFO state file must be rejected");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_state_u64_eliminates_symlink_toctou() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = TempDir::new("toctou");
+        let state_path = dir.path().join("ltp_session_engine_14.state");
+        let decoy = dir.path().join("decoy.txt");
+        std::fs::write(&decoy, "9999\n").expect("write decoy");
+        std::fs::write(&state_path, "42\n").expect("write regular state");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let dir_bg = dir.path().to_path_buf();
+        let state_bg = state_path.clone();
+        let decoy_bg = decoy.clone();
+
+        let swapper = std::thread::spawn(move || {
+            let reg_stage = dir_bg.join("reg.stage");
+            let sym_stage = dir_bg.join("sym.stage");
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = std::fs::write(&reg_stage, "42\n");
+                let _ = std::fs::rename(&reg_stage, &state_bg);
+                let _ = std::fs::remove_file(&sym_stage);
+                let _ = std::os::unix::fs::symlink(&decoy_bg, &sym_stage);
+                let _ = std::fs::rename(&sym_stage, &state_bg);
+            }
+        });
+
+        let mut followed_symlink = false;
+        for _ in 0..4_000 {
+            match read_state_u64(&state_path) {
+                Ok(Some(9999)) => {
+                    followed_symlink = true;
+                    break;
+                }
+                Ok(Some(42)) | Ok(None) | Err(_) => {}
+                Ok(Some(other)) => panic!("unexpected value read: {other}"),
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+
+        assert!(
+            !followed_symlink,
+            "TOCTOU race allowed read_state_u64 to follow swapped symlink and read decoy value 9999"
+        );
     }
 }

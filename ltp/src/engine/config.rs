@@ -23,6 +23,8 @@ pub struct EngineConfig {
     pub ack_margin_micros: u64,
     /// Maximum allowed block / red-buffer size in octets to prevent memory exhaustion (DoS).
     pub max_block_size: u64,
+    /// Maximum aggregate red bytes buffered across all active receive sessions (default 64 MiB).
+    pub max_total_red_bytes: usize,
     /// Inactivity timeout in microseconds after which idle incomplete sessions are cancelled.
     pub session_inactivity_timeout_micros: u64,
     /// Initial session number generator start value.
@@ -36,6 +38,10 @@ pub struct EngineConfig {
     /// Maximum retransmission cycles allowed for a session before cancelling with `RXMTCYCEXC` (RFC 5326 §6.22).
     /// Defaults to 10.
     pub max_rxmt_cycles: u32,
+    /// Maximum distinct report serial numbers tracked per send session before cancelling with `RXMTCYCEXC` (default 256, clamped >= 1).
+    pub max_report_serials_seen: usize,
+    /// Maximum number of outbound encoded segments buffered awaiting transmission (default 4096, clamped >= 1).
+    pub max_outbound_segments: usize,
     /// Allowed client service IDs (RFC 5326 §6.2).
     /// If `None`, any client service ID is accepted. If `Some(services)`, segments targeting
     /// an unregistered client service ID trigger session cancellation with `CR(UNREACH)`.
@@ -53,12 +59,15 @@ impl Default for EngineConfig {
             rtt_micros: 2_000_000,
             ack_margin_micros: 2_000_000,
             max_block_size: 64 * 1024 * 1024,              // 64 MiB
+            max_total_red_bytes: 64 * 1024 * 1024,         // 64 MiB
             session_inactivity_timeout_micros: 60_000_000, // 60s
             initial_session_number: 1,
             max_recv_sessions: 1024,
             max_reports_per_session: 64,
             max_claims_per_report: 20,
             max_rxmt_cycles: 10,
+            max_report_serials_seen: 256,
+            max_outbound_segments: 4096,
             allowed_client_services: None,
         }
     }
