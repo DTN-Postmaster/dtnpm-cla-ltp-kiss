@@ -1542,7 +1542,7 @@ fn test_s28_cancel_sender_retransmission_and_exhaustion() {
     let cp_timeout_2 = cp_timeout_1 + 60_000;
     sender.handle_timer_tick(cp_timeout_2);
 
-    // CS emitted (cancel_retries = 1)
+    // Initial CS emitted (cancel_retries = 0)
     let (_, cs_bytes) = sender.poll_output().expect("initial CS");
     let (cs_seg, _) = hardy_ltp::segment::Segment::parse(&cs_bytes).unwrap();
     assert_eq!(
@@ -1552,21 +1552,33 @@ fn test_s28_cancel_sender_retransmission_and_exhaustion() {
         }
     );
 
-    // Cancel timeout 1 (cancel_retries becomes 2 <= cancel_rtx_limit): retransmit CS
+    // Cancel timeout 1 (cancel_retries becomes 1 <= cancel_rtx_limit): retransmit CS retry 1
     let cancel_timeout_1 = cp_timeout_2 + 60_000;
     sender.handle_timer_tick(cancel_timeout_1);
-    let (_, cs_rtx_bytes) = sender.poll_output().expect("CS retry 1");
-    let (cs_rtx, _) = hardy_ltp::segment::Segment::parse(&cs_rtx_bytes).unwrap();
+    let (_, cs_rtx_bytes_1) = sender.poll_output().expect("CS retry 1");
+    let (cs_rtx_1, _) = hardy_ltp::segment::Segment::parse(&cs_rtx_bytes_1).unwrap();
     assert_eq!(
-        cs_rtx.body,
+        cs_rtx_1.body,
         hardy_ltp::segment::SegmentBody::CancelSender {
             reason: CancelReason::Rlexc,
         }
     );
 
-    // Cancel timeout 2 (cancel_retries > cancel_rtx_limit): session is discarded locally
+    // Cancel timeout 2 (cancel_retries becomes 2 <= cancel_rtx_limit): retransmit CS retry 2
     let cancel_timeout_2 = cancel_timeout_1 + 60_000;
     sender.handle_timer_tick(cancel_timeout_2);
+    let (_, cs_rtx_bytes_2) = sender.poll_output().expect("CS retry 2");
+    let (cs_rtx_2, _) = hardy_ltp::segment::Segment::parse(&cs_rtx_bytes_2).unwrap();
+    assert_eq!(
+        cs_rtx_2.body,
+        hardy_ltp::segment::SegmentBody::CancelSender {
+            reason: CancelReason::Rlexc,
+        }
+    );
+
+    // Cancel timeout 3 (cancel_retries == cancel_rtx_limit): session is discarded locally
+    let cancel_timeout_3 = cancel_timeout_2 + 60_000;
+    sender.handle_timer_tick(cancel_timeout_3);
     assert_eq!(sender.poll_output(), None);
     assert_eq!(sender.next_timer_deadline(), None);
 }
@@ -2736,8 +2748,9 @@ fn test_rs_timeout_cancels_and_records_cancelled_session() {
 fn test_out_of_scope_reports_do_not_keep_session_alive_or_grow_seen_serials() {
     let mut engine = Engine::new(EngineConfig {
         engine_id: EngineId(1),
-        rtt_micros: 600_000_000,
-        ack_margin_micros: 600_000_000,
+        rtt_micros: 15_000_000,
+        ack_margin_micros: 0,
+        cancel_rtx_limit: 2,
         session_inactivity_timeout_micros: 10_000_000, // 10s
         ..Default::default()
     });
@@ -3238,4 +3251,737 @@ fn test_outbound_queue_bounded_by_max_outbound_segments() {
         "outbound queue must be bounded to max_outbound_segments (16), got {queued}"
     );
     assert_eq!(queued, 16);
+}
+
+#[test]
+fn test_aud01_priority_ctrl_drained_before_data_and_never_starved() {
+    let mut engine = Engine::new(EngineConfig {
+        engine_id: EngineId(1),
+        max_segment_payload_len: 100,
+        max_outbound_segments: 16, // 4 ctrl reserve + 12 data cap
+        ..Default::default()
+    });
+    let now = 1_000_000u64;
+
+    // Fill outbound_data to its full 12-segment capacity
+    let block = Bytes::from(vec![0xABu8; 1200]);
+    let _sid = engine
+        .request_transmission(EngineId(2), 1, block, 1200, now)
+        .expect("12-segment block fits in data queue");
+    assert_eq!(engine.outbound_data_len(), 12);
+    assert_eq!(engine.outbound_ctrl_len(), 0);
+
+    // Inject inbound ReportSegment (requires RA) and CancelSender (requires CAS) while data queue is full
+    let rs = hardy_ltp::segment::Segment {
+        session: SessionId {
+            originator: EngineId(1),
+            number: 99,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Report(hardy_ltp::segment::ReportSegment {
+            report_serial: NonZeroU64::new(7).unwrap(),
+            checkpoint_serial: 1,
+            upper_bound: 10,
+            lower_bound: 0,
+            claims: Vec::new(),
+        }),
+    };
+    engine
+        .handle_incoming_segment(EngineId(2), &rs.encode_to_vec(), now)
+        .unwrap();
+
+    let cs = hardy_ltp::segment::Segment {
+        session: SessionId {
+            originator: EngineId(2),
+            number: 55,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::CancelSender {
+            reason: CancelReason::UsrCncld,
+        },
+    };
+    engine
+        .handle_incoming_segment(EngineId(2), &cs.encode_to_vec(), now)
+        .unwrap();
+
+    assert_eq!(engine.outbound_ctrl_len(), 2);
+    assert_eq!(engine.outbound_data_len(), 12);
+    assert!(engine.outbound_len() <= 16);
+
+    // Control ACKs MUST drain FIRST before any bulk data segments
+    let (_, first) = engine.poll_output().expect("first must be RA");
+    let (s1, _) = hardy_ltp::segment::Segment::parse(&first).unwrap();
+    assert_eq!(
+        s1.body,
+        hardy_ltp::segment::SegmentBody::ReportAck { report_serial: 7 }
+    );
+
+    let (_, second) = engine.poll_output().expect("second must be CAS");
+    let (s2, _) = hardy_ltp::segment::Segment::parse(&second).unwrap();
+    assert_eq!(s2.body, hardy_ltp::segment::SegmentBody::CancelAckSender);
+
+    // All 12 data segments (ending with checkpoint) remain intact
+    let mut data_count = 0usize;
+    let mut saw_cp = false;
+    while let Some((_, raw)) = engine.poll_output() {
+        let (seg, _) = hardy_ltp::segment::Segment::parse(&raw).unwrap();
+        if let hardy_ltp::segment::SegmentBody::Data(ds) = seg.body
+            && ds.kind.checkpoint().is_some()
+        {
+            saw_cp = true;
+        }
+        data_count += 1;
+    }
+    assert_eq!(data_count, 12);
+    assert!(saw_cp, "trailing checkpoint must never be dropped");
+}
+
+#[test]
+fn test_aud01_oversized_block_rejected_cleanly_without_false_completion() {
+    let mut engine = Engine::new(EngineConfig {
+        engine_id: EngineId(1),
+        max_segment_payload_len: 100,
+        max_outbound_segments: 16, // 12 data slots available
+        ..Default::default()
+    });
+    let now = 1_000_000u64;
+
+    // Pure Green block needing 15 segments (> 12 available) MUST fail cleanly,
+    // NOT emit a false TransmissionSessionCompleted notice, and NOT consume a session ID.
+    let green_err =
+        engine.request_transmission(EngineId(2), 1, Bytes::from(vec![0x11u8; 1500]), 0, now);
+    assert_eq!(
+        green_err,
+        Err(hardy_ltp::engine::Error::OutboundQueueFull {
+            needed: 15,
+            available: 12,
+        })
+    );
+    assert_eq!(engine.poll_notice(), None);
+    assert_eq!(engine.outbound_len(), 0);
+    assert_eq!(engine.next_session_number(), 1);
+
+    // Pure Red block needing 15 segments (> 12 available) MUST also fail cleanly.
+    let red_err =
+        engine.request_transmission(EngineId(2), 1, Bytes::from(vec![0x22u8; 1500]), 1500, now);
+    assert_eq!(
+        red_err,
+        Err(hardy_ltp::engine::Error::OutboundQueueFull {
+            needed: 15,
+            available: 12,
+        })
+    );
+    assert_eq!(engine.active_send_sessions(), 0);
+    assert_eq!(engine.outbound_len(), 0);
+    assert_eq!(engine.next_session_number(), 1);
+    assert_eq!(engine.next_timer_deadline(), None);
+}
+
+#[test]
+fn test_aud02_closed_recv_session_emits_monotonic_report_serial_and_full_red_len() {
+    let mut sender = Engine::new(EngineConfig {
+        engine_id: EngineId(1),
+        max_segment_payload_len: 1000,
+        ..Default::default()
+    });
+    let mut receiver = Engine::new(EngineConfig {
+        engine_id: EngineId(2),
+        max_segment_payload_len: 1000,
+        ..Default::default()
+    });
+    let now = 1_000_000u64;
+
+    let payload = vec![0x7Au8; 2000];
+    let session_id = sender
+        .request_transmission(EngineId(2), 1, Bytes::copy_from_slice(&payload), 2000, now)
+        .unwrap();
+
+    let mut segs = Vec::new();
+    while let Some((_, raw)) = sender.poll_output() {
+        segs.push(raw);
+    }
+    assert_eq!(segs.len(), 2);
+
+    // Receiver receives both segments -> emits RS(serial=1) covering 0..2000 and delivers block
+    for s in &segs {
+        receiver
+            .handle_incoming_segment(EngineId(1), s, now)
+            .unwrap();
+    }
+    let (_, rs1_bytes) = receiver.poll_output().expect("RS(1)");
+    let (rs1_parsed, _) = hardy_ltp::segment::Segment::parse(&rs1_bytes).unwrap();
+    let rs1_serial = match rs1_parsed.body {
+        hardy_ltp::segment::SegmentBody::Report(rs) => rs.report_serial.get(),
+        other => panic!("expected RS, got {other:?}"),
+    };
+    assert_eq!(rs1_serial, 1);
+
+    // Receiver receives RA(1) and closes session into closed_recv_sessions
+    let ra1 = hardy_ltp::segment::Segment {
+        session: session_id,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::ReportAck { report_serial: 1 },
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &ra1.encode_to_vec(), now + 100)
+        .unwrap();
+    assert_eq!(receiver.active_recv_sessions(), 0);
+
+    // Suppose Sender already recorded report_serial = 1 (e.g. from an earlier partial report
+    // covering only 0..1000) so Sender would deduplicate any report reusing serial = 1!
+    let partial_rs1 = hardy_ltp::segment::Segment {
+        session: session_id,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Report(hardy_ltp::segment::ReportSegment {
+            report_serial: NonZeroU64::new(1).unwrap(),
+            checkpoint_serial: 0,
+            upper_bound: 1000,
+            lower_bound: 0,
+            claims: vec![hardy_ltp::segment::ReceptionClaim {
+                offset: 0,
+                length: 1000,
+            }],
+        }),
+    };
+    sender
+        .handle_incoming_segment(EngineId(2), &partial_rs1.encode_to_vec(), now + 100)
+        .unwrap();
+    while sender.poll_output().is_some() {}
+    assert_eq!(sender.active_send_sessions(), 1);
+
+    // A non-EORP checkpoint (ending at offset 1000 < 2000) arrives at closed Receiver:
+    // Receiver MUST reply with a fresh report_serial == 2 (not 1!) and full upper_bound == 2000.
+    let late_cp = hardy_ltp::segment::Segment {
+        session: session_id,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: hardy_ltp::segment::DataSegKind::RedCp(hardy_ltp::segment::Checkpoint {
+                serial: NonZeroU64::new(2).unwrap(),
+                report_serial: 0,
+            }),
+            data: &payload[..1000],
+        }),
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &late_cp.encode_to_vec(), now + 200)
+        .unwrap();
+
+    let (_, closed_rs_1) = receiver.poll_output().expect("closed session RS #1");
+    let (parsed_1, _) = hardy_ltp::segment::Segment::parse(&closed_rs_1).unwrap();
+    match parsed_1.body {
+        hardy_ltp::segment::SegmentBody::Report(rs) => {
+            assert_eq!(rs.report_serial.get(), 2, "must not reuse report_serial=1");
+            assert_eq!(rs.lower_bound, 0);
+            assert_eq!(rs.upper_bound, 2000, "must cover full red_part_len");
+            assert_eq!(
+                rs.claims,
+                vec![hardy_ltp::segment::ReceptionClaim {
+                    offset: 0,
+                    length: 2000,
+                }]
+            );
+        }
+        other => panic!("expected ReportSegment, got {other:?}"),
+    }
+
+    // Delivering closed_rs_1 to Sender MUST NOT be deduplicated and completes the session!
+    sender
+        .handle_incoming_segment(EngineId(2), &closed_rs_1, now + 300)
+        .unwrap();
+    assert_eq!(
+        sender.poll_notice(),
+        Some(Notice::TransmissionSessionCompleted {
+            session: session_id
+        })
+    );
+    assert_eq!(sender.active_send_sessions(), 0);
+
+    // Another retransmitted checkpoint with inflated offset (e.g. u64::MAX) MUST NOT inflate
+    // the closed session's claimed upper_bound beyond red_part_len (2000), while still
+    // incrementing report_serial monotonically to 3.
+    let inflated_cp = hardy_ltp::segment::Segment {
+        session: session_id,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+            client_service: 1,
+            offset: u64::MAX,
+            kind: hardy_ltp::segment::DataSegKind::RedCp(hardy_ltp::segment::Checkpoint {
+                serial: NonZeroU64::new(3).unwrap(),
+                report_serial: 0,
+            }),
+            data: &[],
+        }),
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &inflated_cp.encode_to_vec(), now + 400)
+        .unwrap();
+    let (_, closed_rs_2) = receiver.poll_output().expect("closed session RS #2");
+    let (parsed_2, _) = hardy_ltp::segment::Segment::parse(&closed_rs_2).unwrap();
+    match parsed_2.body {
+        hardy_ltp::segment::SegmentBody::Report(rs) => {
+            assert_eq!(rs.report_serial.get(), 3);
+            assert_eq!(
+                rs.upper_bound, 2000,
+                "untrusted cp_end must never inflate closed-session upper_bound"
+            );
+            assert_eq!(
+                rs.claims,
+                vec![hardy_ltp::segment::ReceptionClaim {
+                    offset: 0,
+                    length: 2000,
+                }]
+            );
+        }
+        other => panic!("expected ReportSegment, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_aud03_segmented_report_contiguous_tiling_no_interchunk_gap() {
+    let mut sender = Engine::new(EngineConfig {
+        engine_id: EngineId(1),
+        max_segment_payload_len: 4,
+        ..Default::default()
+    });
+    let mut receiver = Engine::new(EngineConfig {
+        engine_id: EngineId(2),
+        max_segment_payload_len: 4,
+        max_claims_per_report: 2,
+        ..Default::default()
+    });
+    let now = 1_000_000u64;
+
+    let payload: Vec<u8> = (0..20u8).collect();
+    let session_id = sender
+        .request_transmission(EngineId(2), 1, Bytes::copy_from_slice(&payload), 20, now)
+        .unwrap();
+
+    // 5 segments: [0..4), [4..8), [8..12), [12..16), [16..20) CP+EORP+EOB
+    let mut segs = Vec::new();
+    while let Some((_, raw)) = sender.poll_output() {
+        segs.push(raw);
+    }
+    assert_eq!(segs.len(), 5);
+
+    // Deliver [0..4), [8..12), [16..20), DROPPING [4..8) and [12..16)
+    receiver
+        .handle_incoming_segment(EngineId(1), &segs[0], now)
+        .unwrap();
+    receiver
+        .handle_incoming_segment(EngineId(1), &segs[2], now)
+        .unwrap();
+    receiver
+        .handle_incoming_segment(EngineId(1), &segs[4], now)
+        .unwrap();
+
+    // Receiver splits 3 runs across max_claims_per_report=2 into 2 contiguously tiled reports
+    let mut rs_wires = Vec::new();
+    let mut reports = Vec::new();
+    while let Some((_, raw)) = receiver.poll_output() {
+        let (parsed, _) = hardy_ltp::segment::Segment::parse(&raw).unwrap();
+        if let hardy_ltp::segment::SegmentBody::Report(rs) = parsed.body {
+            reports.push(rs);
+        }
+        rs_wires.push(raw);
+    }
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].lower_bound, 0);
+    assert_eq!(reports[0].upper_bound, 12);
+    assert_eq!(
+        reports[1].lower_bound, 12,
+        "chunk 1 lower_bound must equal chunk 0 upper_bound so gap [12..16) is covered"
+    );
+    assert_eq!(reports[1].upper_bound, 20);
+    assert_eq!(
+        reports[1].claims,
+        vec![hardy_ltp::segment::ReceptionClaim {
+            offset: 4,
+            length: 4,
+        }]
+    );
+
+    // Deliver BOTH reports to sender: sender must retransmit BOTH [4..8) and [12..16) immediately
+    for rs_wire in &rs_wires {
+        sender
+            .handle_incoming_segment(EngineId(2), rs_wire, now + 100)
+            .unwrap();
+    }
+
+    let mut retransmitted_offsets = Vec::new();
+    while let Some((_, raw)) = sender.poll_output() {
+        let (parsed, _) = hardy_ltp::segment::Segment::parse(&raw).unwrap();
+        if let hardy_ltp::segment::SegmentBody::Data(ds) = &parsed.body {
+            retransmitted_offsets.push((ds.offset, ds.data.len()));
+        }
+        receiver
+            .handle_incoming_segment(EngineId(1), &raw, now + 200)
+            .unwrap();
+    }
+    assert!(
+        retransmitted_offsets.contains(&(4, 4)) && retransmitted_offsets.contains(&(12, 4)),
+        "both gaps [4..8) and [12..16) must be retransmitted immediately: {retransmitted_offsets:?}"
+    );
+
+    // Receiver must now deliver the complete reassembled 20-byte block immediately
+    match receiver.poll_notice() {
+        Some(Notice::RedPartReceived { session, data, .. }) => {
+            assert_eq!(session, session_id);
+            assert_eq!(data, payload);
+        }
+        other => panic!("expected complete RedPartReceived, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_aud06_zero_length_red_checkpoint_at_offset_zero_produces_valid_report() {
+    let mut receiver = Engine::new(EngineConfig {
+        engine_id: EngineId(2),
+        ..Default::default()
+    });
+    let session_id = SessionId {
+        originator: EngineId(1),
+        number: 606,
+    };
+    let now = 1_000_000u64;
+
+    let zero_cp = hardy_ltp::segment::Segment {
+        session: session_id,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: hardy_ltp::segment::DataSegKind::RedCp(hardy_ltp::segment::Checkpoint {
+                serial: NonZeroU64::new(1).unwrap(),
+                report_serial: 0,
+            }),
+            data: &[],
+        }),
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &zero_cp.encode_to_vec(), now)
+        .unwrap();
+
+    let (_, rs_bytes) = receiver
+        .poll_output()
+        .expect("0-length Red checkpoint at offset 0 must emit valid RS");
+    let (parsed, consumed) = hardy_ltp::segment::Segment::parse(&rs_bytes)
+        .expect("emitted RS must satisfy Segment::parse BoundsInvariant");
+    assert_eq!(consumed, rs_bytes.len());
+    match parsed.body {
+        hardy_ltp::segment::SegmentBody::Report(rs) => {
+            assert_eq!(rs.lower_bound, 0);
+            assert_eq!(rs.upper_bound, 1);
+            assert!(rs.claims.is_empty());
+        }
+        other => panic!("expected ReportSegment, got {other:?}"),
+    }
+
+    // Also verify when [0..10) was already received before a 0-length CP at offset 0:
+    // receiver must truthfully claim (0, 1) within scope [0..1) rather than falsely claiming nothing.
+    let session_id_2 = SessionId {
+        originator: EngineId(1),
+        number: 607,
+    };
+    let red_prefix = hardy_ltp::segment::Segment {
+        session: session_id_2,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: hardy_ltp::segment::DataSegKind::Red,
+            data: &[0xAA; 10],
+        }),
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &red_prefix.encode_to_vec(), now)
+        .unwrap();
+    let zero_cp_2 = hardy_ltp::segment::Segment {
+        session: session_id_2,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: hardy_ltp::segment::DataSegKind::RedCp(hardy_ltp::segment::Checkpoint {
+                serial: NonZeroU64::new(1).unwrap(),
+                report_serial: 0,
+            }),
+            data: &[],
+        }),
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &zero_cp_2.encode_to_vec(), now)
+        .unwrap();
+    let (_, rs2_bytes) = receiver
+        .poll_output()
+        .expect("0-length Red CP after prior data must emit valid RS");
+    let (parsed2, _) = hardy_ltp::segment::Segment::parse(&rs2_bytes).unwrap();
+    match parsed2.body {
+        hardy_ltp::segment::SegmentBody::Report(rs) => {
+            assert_eq!(rs.lower_bound, 0);
+            assert_eq!(rs.upper_bound, 1);
+            assert_eq!(
+                rs.claims,
+                vec![hardy_ltp::segment::ReceptionClaim {
+                    offset: 0,
+                    length: 1,
+                }]
+            );
+        }
+        other => panic!("expected ReportSegment, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_aud01_gap_rtx_does_not_promote_orphaned_cp_when_data_queue_full() {
+    let mut sender = Engine::new(EngineConfig {
+        engine_id: EngineId(1),
+        max_segment_payload_len: 10,
+        max_outbound_segments: 16, // 12 data slots + 4 ctrl slots
+        ..Default::default()
+    });
+    let now = 1_000_000u64;
+
+    // Session 1: 30 bytes (3 Red segments: [0..10), [10..20), [20..30) CP)
+    let sid1 = sender
+        .request_transmission(EngineId(2), 1, Bytes::from(vec![0x11u8; 30]), 30, now)
+        .unwrap();
+    while sender.poll_output().is_some() {}
+
+    // Saturate outbound_data completely with Session 2 (12 segments = 120 bytes)
+    let _sid2 = sender
+        .request_transmission(EngineId(2), 1, Bytes::from(vec![0x22u8; 120]), 120, now)
+        .unwrap();
+    assert_eq!(sender.outbound_data_len(), 12);
+    assert_eq!(sender.outbound_ctrl_len(), 0);
+
+    // Feed an RS for Session 1 reporting ALL 3 segments [0..30) missing -> requires 2 non-CP
+    // gap data chunks + 1 final CP chunk. Since outbound_data is full, the 2 preceding gap
+    // chunks cannot be queued, so the final CP must NOT be promoted ahead into outbound_ctrl
+    // (only the unconditional RA goes into outbound_ctrl; CP timer stays armed for clean recovery).
+    let rs = hardy_ltp::segment::Segment {
+        session: sid1,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Report(hardy_ltp::segment::ReportSegment {
+            report_serial: NonZeroU64::new(1).unwrap(),
+            checkpoint_serial: 1,
+            upper_bound: 30,
+            lower_bound: 0,
+            claims: Vec::new(),
+        }),
+    };
+    sender
+        .handle_incoming_segment(EngineId(2), &rs.encode_to_vec(), now + 100)
+        .unwrap();
+
+    assert_eq!(
+        sender.outbound_ctrl_len(),
+        1,
+        "only RA should enter outbound_ctrl; orphaned gap CP must not bypass dropped gap chunks"
+    );
+    let (_, ctrl_raw) = sender.poll_ctrl_output().unwrap();
+    let (ctrl_seg, _) = hardy_ltp::segment::Segment::parse(&ctrl_raw).unwrap();
+    assert_eq!(
+        ctrl_seg.body,
+        hardy_ltp::segment::SegmentBody::ReportAck { report_serial: 1 }
+    );
+    assert!(
+        sender.next_timer_deadline().is_some(),
+        "CP timer must remain armed to retry after outbound_data drains"
+    );
+}
+
+#[test]
+fn test_aud07_inactivity_timeout_arms_cancel_retry_timer_and_uniform_retries() {
+    // 1. Sender inactivity timeout must arm reliable CancelSender retries (0..=cancel_rtx_limit)
+    let mut sender = Engine::new(EngineConfig {
+        engine_id: EngineId(1),
+        rtt_micros: 1_000_000,
+        ack_margin_micros: 0,
+        checkpoint_rtx_limit: 10,
+        cancel_rtx_limit: 2,
+        session_inactivity_timeout_micros: 500_000, // Fires before first CP timeout (1s)
+        ..Default::default()
+    });
+    let mut now = 1_000_000u64;
+    let sid = sender
+        .request_transmission(EngineId(2), 1, Bytes::from_static(b"inact"), 5, now)
+        .unwrap();
+    while sender.poll_output().is_some() {}
+
+    // Trigger inactivity timeout at t = 1_500_000 -> initial CS emitted (retries = 0), cancel timer armed
+    now += 500_000;
+    sender.handle_timer_tick(now);
+    assert_eq!(
+        sender.poll_notice(),
+        Some(Notice::TransmissionSessionCancelled {
+            session: sid,
+            reason: CancelReason::Rlexc,
+        })
+    );
+    let (_, cs0) = sender.poll_output().expect("initial CS on inactivity");
+    assert_eq!(
+        hardy_ltp::segment::Segment::parse(&cs0).unwrap().0.body,
+        hardy_ltp::segment::SegmentBody::CancelSender {
+            reason: CancelReason::Rlexc,
+        }
+    );
+    assert_eq!(
+        sender.next_timer_deadline(),
+        Some(now + 1_000_000),
+        "inactivity timeout MUST arm cancel retry timer instead of fire-and-forget removal"
+    );
+    assert_eq!(sender.active_send_sessions(), 1);
+
+    // Retry 1 and Retry 2 (cancel_rtx_limit = 2 -> 2 retransmissions, 3 total CS emissions)
+    for retry in 1..=2u64 {
+        now += 1_000_000;
+        sender.handle_timer_tick(now);
+        let (_, cs_rtx) = sender
+            .poll_output()
+            .unwrap_or_else(|| panic!("expected CS retry {retry}"));
+        assert_eq!(
+            hardy_ltp::segment::Segment::parse(&cs_rtx).unwrap().0.body,
+            hardy_ltp::segment::SegmentBody::CancelSender {
+                reason: CancelReason::Rlexc,
+            }
+        );
+        assert_eq!(sender.rtx_count(), retry);
+    }
+
+    // Timeout 3 exceeds cancel_rtx_limit -> session removed cleanly
+    now += 1_000_000;
+    sender.handle_timer_tick(now);
+    assert_eq!(sender.poll_output(), None);
+    assert_eq!(sender.active_send_sessions(), 0);
+    assert_eq!(sender.next_timer_deadline(), None);
+
+    // 2. Receiver inactivity timeout on Red session must also arm CR retries and converge on CAR
+    let mut receiver = Engine::new(EngineConfig {
+        engine_id: EngineId(2),
+        rtt_micros: 200_000,
+        ack_margin_micros: 0,
+        cancel_rtx_limit: 0, // 0 retries = 1 initial CR, then remove on first cancel timeout
+        session_inactivity_timeout_micros: 500_000,
+        ..Default::default()
+    });
+    let rsid = SessionId {
+        originator: EngineId(1),
+        number: 707,
+    };
+    let red_seg = hardy_ltp::segment::Segment {
+        session: rsid,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: hardy_ltp::segment::DataSegKind::Red,
+            data: b"partial",
+        }),
+    };
+    receiver
+        .handle_incoming_segment(EngineId(1), &red_seg.encode_to_vec(), 1_000_000)
+        .unwrap();
+
+    // Inactivity fires at 1_500_000 -> emits initial CR, frees red bytes, arms cancel timer
+    receiver.handle_timer_tick(1_500_000);
+    assert_eq!(receiver.total_red_bytes(), 0);
+    let (_, cr0) = receiver.poll_output().expect("initial CR on inactivity");
+    assert_eq!(
+        hardy_ltp::segment::Segment::parse(&cr0).unwrap().0.body,
+        hardy_ltp::segment::SegmentBody::CancelReceiver {
+            reason: CancelReason::Rlexc,
+        }
+    );
+    assert_eq!(receiver.next_timer_deadline(), Some(1_700_000));
+
+    // With cancel_rtx_limit == 0, first cancel timeout cleans up without extra retransmission
+    receiver.handle_timer_tick(1_700_000);
+    assert_eq!(receiver.poll_output(), None);
+    assert_eq!(receiver.active_recv_sessions(), 0);
+    assert_eq!(receiver.next_timer_deadline(), None);
+}
+
+#[test]
+fn test_aud10_acked_reports_do_not_count_against_max_reports_per_session() {
+    let mut receiver = Engine::new(EngineConfig {
+        engine_id: EngineId(2),
+        max_reports_per_session: 2,
+        ..Default::default()
+    });
+    let session_id = SessionId {
+        originator: EngineId(1),
+        number: 1010,
+    };
+    let mut now = 1_000_000u64;
+
+    // Send 6 sequential checkpoints, acknowledging each RS with RA before the next arrives.
+    // Even though total reports issued (6) > max_reports_per_session (2), unacked count never exceeds 1!
+    for idx in 0..6u64 {
+        let is_last = idx == 5;
+        let cp = hardy_ltp::segment::Checkpoint {
+            serial: NonZeroU64::new(idx + 1).unwrap(),
+            report_serial: 0,
+        };
+        let kind = if is_last {
+            hardy_ltp::segment::DataSegKind::RedCpEorpEob(cp)
+        } else {
+            hardy_ltp::segment::DataSegKind::RedCp(cp)
+        };
+        let seg = hardy_ltp::segment::Segment {
+            session: session_id,
+            header_ext: Vec::new(),
+            trailer_ext: Vec::new(),
+            body: hardy_ltp::segment::SegmentBody::Data(hardy_ltp::segment::DataSegment {
+                client_service: 1,
+                offset: idx * 10,
+                kind,
+                data: &[0x5Au8; 10],
+            }),
+        };
+        receiver
+            .handle_incoming_segment(EngineId(1), &seg.encode_to_vec(), now)
+            .unwrap();
+
+        let (_, rs_wire) = receiver.poll_output().expect("must emit RS");
+        let (parsed, _) = hardy_ltp::segment::Segment::parse(&rs_wire).unwrap();
+        let rs_serial = match parsed.body {
+            hardy_ltp::segment::SegmentBody::Report(rs) => rs.report_serial.get(),
+            other => panic!("expected ReportSegment, got {other:?}"),
+        };
+
+        let ra = hardy_ltp::segment::Segment {
+            session: session_id,
+            header_ext: Vec::new(),
+            trailer_ext: Vec::new(),
+            body: hardy_ltp::segment::SegmentBody::ReportAck {
+                report_serial: rs_serial,
+            },
+        };
+        now += 10_000;
+        receiver
+            .handle_incoming_segment(EngineId(1), &ra.encode_to_vec(), now)
+            .unwrap();
+    }
+
+    assert_eq!(receiver.active_recv_sessions(), 0);
+    match receiver.poll_notice() {
+        Some(Notice::RedPartReceived { data, eob, .. }) => {
+            assert_eq!(data.len(), 60);
+            assert!(eob);
+        }
+        other => panic!("expected RedPartReceived without false RLEXC, got {other:?}"),
+    }
 }

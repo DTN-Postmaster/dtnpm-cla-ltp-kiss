@@ -31,6 +31,24 @@ fn advance_nonzero(base: u64, delta: u64) -> u64 {
     (((base_zero_based + u128::from(delta)) % modulus) as u64) + 1
 }
 
+/// Computes the forward modular distance from `from` to `to` in non-zero `u64` space
+/// (`1..=u64::MAX`, modulus `u64::MAX`).
+#[must_use]
+fn cyclic_distance_nonzero(from: u64, to: u64) -> u64 {
+    let f = u128::from(from.max(1) - 1);
+    let t = u128::from(to.max(1) - 1);
+    let m = u128::from(u64::MAX);
+    ((t + m - f) % m) as u64
+}
+
+/// Returns `true` if `candidate` is strictly ahead of `reference` in cyclic non-zero `u64`
+/// session space (`1..=u64::MAX`), handling wrap-around across `u64::MAX -> 1`.
+#[must_use]
+fn is_cyclic_ahead(candidate: u64, reference: u64) -> bool {
+    let dist = cyclic_distance_nonzero(reference, candidate);
+    dist > 0 && dist <= (u64::MAX / 2)
+}
+
 /// Ensures `dir` exists, using `0o700` permissions on Unix when creating new directories.
 /// Emits a warning on Unix if an existing directory has group/world permissions (`mode & 0o077 != 0`).
 fn ensure_state_dir(dir: &Path) -> io::Result<()> {
@@ -138,22 +156,30 @@ fn atomic_write_u64(target_path: &Path, value: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Compacts `path` to `next` unless an external process already wrote a higher value.
+/// Compacts `path` to `next` unless an external process already wrote a cyclically newer value.
 /// Returns `(new_persisted_upper, wrote_to_disk)`.
 fn compact_state_sync(path: &Path, next: u64, persisted_upper: u64) -> io::Result<(u64, bool)> {
     if next == persisted_upper {
         return Ok((persisted_upper, false));
     }
-    if let Ok(Some(on_disk)) = read_state_u64(path)
-        && on_disk > persisted_upper
-    {
-        tracing::warn!(
-            path = %path.display(),
-            on_disk,
-            persisted_upper,
-            "LTP session state on disk was advanced externally; skipping shutdown compaction"
-        );
-        return Ok((on_disk, false));
+    match read_state_u64(path) {
+        Ok(Some(on_disk)) if is_cyclic_ahead(on_disk, persisted_upper) => {
+            tracing::warn!(
+                path = %path.display(),
+                on_disk,
+                persisted_upper,
+                "LTP session state on disk was advanced externally; skipping shutdown compaction"
+            );
+            return Ok((on_disk, false));
+        }
+        Ok(Some(_)) | Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                "Failed to verify existing LTP session state before compaction: {err}"
+            );
+            return Err(err);
+        }
     }
     atomic_write_u64(path, next)?;
     Ok((next, true))
@@ -192,9 +218,19 @@ impl SessionCounterStore {
 
         ensure_state_dir(dir)?;
         let state_path = dir.join(format!("ltp_session_engine_{}.state", engine_id.0));
-        let persisted = read_state_u64(&state_path)?.unwrap_or(1);
-
-        let start = persisted.max(floor);
+        let start = match (read_state_u64(&state_path)?, min_initial_session) {
+            (Some(persisted), Some(raw_floor)) => {
+                let floor = raw_floor.max(1);
+                if is_cyclic_ahead(floor, persisted) {
+                    floor
+                } else {
+                    persisted
+                }
+            }
+            (Some(persisted), None) => persisted,
+            (None, Some(raw_floor)) => raw_floor.max(1),
+            (None, None) => 1,
+        };
         let next_block_start = advance_nonzero(start, block_size);
         atomic_write_u64(&state_path, next_block_start)?;
 
@@ -373,6 +409,48 @@ mod tests {
         assert_eq!(advance_nonzero(u64::MAX, u64::MAX), u64::MAX);
         assert_eq!(advance_nonzero(1, u64::MAX), 1);
         assert_eq!(advance_nonzero(42, 1000), 1042);
+    }
+
+    #[test]
+    fn test_cyclic_comparison_across_u64_max_wraparound() {
+        assert!(is_cyclic_ahead(1, u64::MAX));
+        assert!(is_cyclic_ahead(5, u64::MAX - 10));
+        assert!(!is_cyclic_ahead(u64::MAX, 1));
+        assert!(!is_cyclic_ahead(u64::MAX - 10, 5));
+        assert!(!is_cyclic_ahead(u64::MAX, u64::MAX));
+        assert!(is_cyclic_ahead(5000, 104));
+        assert!(!is_cyclic_ahead(104, 5000));
+
+        // External advance crossing u64::MAX -> 1 must not be regressed by shutdown compaction.
+        let dir = TempDir::new("wraparound_compact");
+        let mut store =
+            SessionCounterStore::open(Some(dir.path()), EngineId(77), 10, Some(u64::MAX - 15))
+                .expect("open near u64::MAX");
+        assert_eq!(store.initial_session_number(), u64::MAX - 15);
+        let state_path = store.state_path().expect("state path").to_path_buf();
+        assert_eq!(read_state(&state_path), u64::MAX - 5);
+
+        // External process wraps past u64::MAX to 12.
+        std::fs::write(&state_path, "12\n").expect("write wrapped value");
+        store
+            .flush_on_shutdown(u64::MAX - 12)
+            .expect("flush must detect wraparound advance");
+        assert_eq!(
+            read_state(&state_path),
+            12,
+            "shutdown compaction must preserve wrapped external counter 12"
+        );
+        drop(store);
+
+        // Reopening with an older pre-wrap floor (u64::MAX - 15) must NOT regress from 12.
+        let store2 =
+            SessionCounterStore::open(Some(dir.path()), EngineId(77), 10, Some(u64::MAX - 15))
+                .expect("reopen after wraparound");
+        assert_eq!(
+            store2.initial_session_number(),
+            12,
+            "reopen must not regress from wrapped value 12 back to u64::MAX - 15"
+        );
     }
 
     #[test]

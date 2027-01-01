@@ -4016,3 +4016,869 @@ async fn test_kiss_tcp_accepts_unknown_engine_id_when_allow_unidentified_rf_enab
 
     cla.unregister().await;
 }
+
+/// AUD-04: Late ReportSegments on recently closed send sessions resolve the exact destination
+/// peer EngineId via `closed_send_peers` (both in multi-peer KISS-TCP and UDP NAT-rebinding),
+/// never falling back to a random HashMap key or hardcoded `EngineId(2)`.
+#[tokio::test]
+async fn test_aud04_closed_send_session_late_rs_resolves_exact_peer_kiss_and_udp()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Multi-peer KISS-TCP with EngineId(10) and EngineId(20) (neither is EngineId(2))
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+
+    let (disp_tx, _disp_rx) = mpsc::channel(16);
+    let (outc_tx, mut outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp(server_addr, 0),
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_secs(5),
+        ack_margin: Duration::from_secs(1),
+        peers: vec![
+            PeerEntry {
+                engine_id: EngineId(10),
+                address: Some(server_addr),
+                node_id: Some("dtn://peer-10/".parse()?),
+                ..Default::default()
+            },
+            PeerEntry {
+                engine_id: EngineId(20),
+                address: Some(server_addr),
+                node_id: Some("dtn://peer-20/".parse()?),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg); // allow_unidentified_rf = false
+    cla.on_register(sink, &[], None).await;
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+
+    // Forward bundle to EngineId(20)
+    let bundle_id = create_test_bundle_id("aud04-kiss");
+    let mut payload_stream = Bytes::from_static(b"AUD04-DATA");
+    let res = cla
+        .forward(
+            None,
+            &engine_id_to_cla_address(EngineId(20)),
+            &bundle_id,
+            10,
+            &mut payload_stream,
+        )
+        .await?;
+    assert!(matches!(res, ForwardBundleResult::Accepted));
+
+    // Read CP from driver
+    let mut accum = Vec::new();
+    let mut buf = [0u8; 2048];
+    let (cp_session, cp_serial) = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await??;
+        accum.extend_from_slice(&buf[..n]);
+        if let Some((frame, consumed)) = decode_frame(&accum)? {
+            accum.drain(..consumed);
+            let (seg, _) = LtpSegment::parse(&frame.payload)?;
+            if let SegmentBody::Data(ds) = seg.body
+                && let Some(cp) = ds.kind.checkpoint()
+            {
+                break (seg.session, cp.serial);
+            }
+        }
+    };
+
+    // Complete the session by sending RS(1)
+    let rs1 = LtpSegment {
+        session: cp_session,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Report(ReportSegment {
+            report_serial: NonZeroU64::MIN,
+            checkpoint_serial: cp_serial.get(),
+            upper_bound: 10,
+            lower_bound: 0,
+            claims: vec![ReceptionClaim {
+                offset: 0,
+                length: 10,
+            }],
+        }),
+    }
+    .encode_to_vec();
+    let mut framed_rs1 = Vec::new();
+    encode_frame(0, KissCommand::Data, &rs1, &mut framed_rs1);
+    stream.write_all(&framed_rs1).await?;
+    stream.flush().await?;
+
+    // Wait for completion outcome AND drain first RA(1)
+    let (_, outcome) = tokio::time::timeout(Duration::from_secs(2), outc_rx.recv())
+        .await?
+        .ok_or("outcome closed")?;
+    assert_eq!(outcome, TransferOutcome::Completed);
+
+    loop {
+        if let Some((frame, consumed)) = decode_frame(&accum)? {
+            accum.drain(..consumed);
+            let (seg, _) = LtpSegment::parse(&frame.payload)?;
+            if matches!(seg.body, SegmentBody::ReportAck { report_serial: 1 }) {
+                break;
+            }
+        }
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await??;
+        accum.extend_from_slice(&buf[..n]);
+    }
+
+    // Re-send RS(1) AFTER SendSession was closed and removed from Engine:
+    // Driver MUST resolve exact peer EngineId(20) via closed_send_peers and emit RA(1).
+    stream.write_all(&framed_rs1).await?;
+    stream.flush().await?;
+
+    let mut got_late_ra = false;
+    while !got_late_ra {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await??;
+        accum.extend_from_slice(&buf[..n]);
+        while let Some((frame, consumed)) = decode_frame(&accum)? {
+            accum.drain(..consumed);
+            let (seg, _) = LtpSegment::parse(&frame.payload)?;
+            if seg.session == cp_session
+                && matches!(seg.body, SegmentBody::ReportAck { report_serial: 1 })
+            {
+                got_late_ra = true;
+                break;
+            }
+        }
+    }
+    assert!(got_late_ra, "late RS on closed KISS session must emit RA");
+
+    cla.unregister().await;
+
+    // 2. Multi-peer UDP with ephemeral port rebinding sending late RS on closed session
+    let (disp_tx_u, _disp_rx_u) = mpsc::channel(16);
+    let (outc_tx_u, mut outc_rx_u) = mpsc::channel(16);
+    let sink_u = Box::new(MockSink {
+        dispatches: disp_tx_u,
+        outcomes: outc_tx_u,
+    });
+    let peer10_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let peer20_sock_a = UdpSocket::bind("127.0.0.1:0").await?;
+    let peer20_sock_b = UdpSocket::bind("127.0.0.1:0").await?;
+
+    let udp_cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse()?,
+        },
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_secs(5),
+        ack_margin: Duration::from_secs(1),
+        peers: vec![
+            PeerEntry {
+                engine_id: EngineId(10),
+                address: Some(peer10_sock.local_addr()?),
+                node_id: None,
+                ..Default::default()
+            },
+            PeerEntry {
+                engine_id: EngineId(20),
+                address: Some(peer20_sock_a.local_addr()?),
+                node_id: None,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let udp_cla = LtpCla::new(udp_cfg);
+    udp_cla.on_register(sink_u, &[], None).await;
+    let udp_addr = udp_cla.local_addr().await?;
+
+    let bundle_u = create_test_bundle_id("aud04-udp");
+    let mut u_stream = Bytes::from_static(b"AUD04-UDP!");
+    assert!(matches!(
+        udp_cla
+            .forward(
+                None,
+                &engine_id_to_cla_address(EngineId(20)),
+                &bundle_u,
+                10,
+                &mut u_stream,
+            )
+            .await?,
+        ForwardBundleResult::Accepted
+    ));
+
+    let mut ubuf = [0u8; 2048];
+    let (n, _) =
+        tokio::time::timeout(Duration::from_secs(2), peer20_sock_a.recv_from(&mut ubuf)).await??;
+    let (cp_u, _) = LtpSegment::parse(&ubuf[..n])?;
+    let cp_u_session = cp_u.session;
+    let cp_u_serial = match cp_u.body {
+        SegmentBody::Data(ds) => ds.kind.checkpoint().ok_or("expected CP")?.serial.get(),
+        _ => return Err("expected Data".into()),
+    };
+
+    // Complete session from sock_a
+    let rs_u = LtpSegment {
+        session: cp_u_session,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Report(ReportSegment {
+            report_serial: NonZeroU64::MIN,
+            checkpoint_serial: cp_u_serial,
+            upper_bound: 10,
+            lower_bound: 0,
+            claims: vec![ReceptionClaim {
+                offset: 0,
+                length: 10,
+            }],
+        }),
+    }
+    .encode_to_vec();
+    peer20_sock_a.send_to(&rs_u, udp_addr).await?;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(2), peer20_sock_a.recv_from(&mut ubuf)).await??;
+    let (_, u_outcome) = tokio::time::timeout(Duration::from_secs(2), outc_rx_u.recv())
+        .await?
+        .ok_or("udp outcome closed")?;
+    assert_eq!(u_outcome, TransferOutcome::Completed);
+
+    // Late retransmitted RS arrives from peer20_sock_b (new ephemeral port on same IP, NOT in addr_to_engine!)
+    peer20_sock_b.send_to(&rs_u, udp_addr).await?;
+    let (rn, _) =
+        tokio::time::timeout(Duration::from_secs(2), peer20_sock_b.recv_from(&mut ubuf)).await??;
+    let (late_ra, _) = LtpSegment::parse(&ubuf[..rn])?;
+    assert_eq!(late_ra.session, cp_u_session);
+    assert_eq!(late_ra.body, SegmentBody::ReportAck { report_serial: 1 });
+
+    udp_cla.unregister().await;
+    Ok(())
+}
+
+/// AUD-05: Concurrent inbound session control ACKs (`RS`) are never starved behind our own
+/// outbound `WaitForReport` half-duplex checkpoint turnaround pause, even if an outbound `RA`
+/// sits ahead in the control queue.
+#[tokio::test]
+async fn test_aud05_half_duplex_wait_for_report_does_not_starve_inbound_rs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+
+    let (disp_tx, mut disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp(server_addr, 0)
+            .with_half_duplex(TurnaroundMode::WaitForReport, Duration::from_secs(4)),
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_secs(10),
+        ack_margin: Duration::from_secs(1),
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(server_addr),
+            node_id: Some("dtn://peer-2/".parse()?),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+
+    // Station 1 sends outbound bundle -> emits CP and enters 4-second WaitForReport pause
+    let bid = create_test_bundle_id("aud05-outbound");
+    let mut s = Bytes::from_static(b"OUTBOUND");
+    assert!(matches!(
+        cla.forward(None, &ClaAddress::Tcp(server_addr), &bid, 8, &mut s)
+            .await?,
+        ForwardBundleResult::Accepted
+    ));
+
+    let mut accum = Vec::new();
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await??;
+    accum.extend_from_slice(&buf[..n]);
+    let (cp_frame, consumed) = decode_frame(&accum)?.ok_or("expected outbound CP frame")?;
+    accum.drain(..consumed);
+    let (cp_seg, _) = LtpSegment::parse(&cp_frame.payload)?;
+    assert_eq!(cp_seg.session.originator, EngineId(1));
+
+    // While Station 1 is paused on WaitForReport (4s timeout), inject:
+    // (a) an unrelated outbound RS (putting an outbound RA at the head of outbound_ctrl)
+    let stale_outbound_rs = LtpSegment {
+        session: SessionId {
+            originator: EngineId(1),
+            number: 999,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Report(ReportSegment {
+            report_serial: NonZeroU64::MIN,
+            checkpoint_serial: 1,
+            upper_bound: 8,
+            lower_bound: 0,
+            claims: vec![ReceptionClaim {
+                offset: 0,
+                length: 8,
+            }],
+        }),
+    }
+    .encode_to_vec();
+    let mut framed_stale = Vec::new();
+    encode_frame(0, KissCommand::Data, &stale_outbound_rs, &mut framed_stale);
+
+    // (b) a concurrent inbound CP from EngineId(2)
+    let inbound_session = SessionId {
+        originator: EngineId(2),
+        number: 50,
+    };
+    let inbound_cp = LtpSegment {
+        session: inbound_session,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::RedCpEorpEob(Checkpoint {
+                serial: NonZeroU64::MIN,
+                report_serial: 0,
+            }),
+            data: b"INBOUND-MSG",
+        }),
+    }
+    .encode_to_vec();
+    let mut framed_in_cp = Vec::new();
+    encode_frame(0, KissCommand::Data, &inbound_cp, &mut framed_in_cp);
+
+    // (c) a peer CancelReceiver on a non-awaited local session -> must emit CAR immediately
+    let non_awaited_cr = LtpSegment {
+        session: SessionId {
+            originator: EngineId(1),
+            number: 888,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::CancelReceiver {
+            reason: CancelReason::UsrCncld,
+        },
+    }
+    .encode_to_vec();
+    let mut framed_cr = Vec::new();
+    encode_frame(0, KissCommand::Data, &non_awaited_cr, &mut framed_cr);
+
+    // (d) a peer CancelSender on an inbound session -> must emit CAS immediately
+    let inbound_cs_session = SessionId {
+        originator: EngineId(2),
+        number: 51,
+    };
+    let inbound_cs = LtpSegment {
+        session: inbound_cs_session,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::CancelSender {
+            reason: CancelReason::UsrCncld,
+        },
+    }
+    .encode_to_vec();
+    let mut framed_cs = Vec::new();
+    encode_frame(0, KissCommand::Data, &inbound_cs, &mut framed_cs);
+
+    let sent_at = tokio::time::Instant::now();
+    stream.write_all(&framed_stale).await?;
+    stream.write_all(&framed_in_cp).await?;
+    stream.write_all(&framed_cr).await?;
+    stream.write_all(&framed_cs).await?;
+    stream.flush().await?;
+
+    // Station 1 MUST emit inbound RS, inbound CAS, and non-awaited CAR immediately (< 4s timeout)
+    let mut saw_inbound_rs = false;
+    let mut saw_car = false;
+    let mut saw_cas = false;
+    while !(saw_inbound_rs && saw_car && saw_cas) {
+        let n2 = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await??;
+        accum.extend_from_slice(&buf[..n2]);
+        while let Some((frame, consumed2)) = decode_frame(&accum)? {
+            accum.drain(..consumed2);
+            let (seg, _) = LtpSegment::parse(&frame.payload)?;
+            if seg.session == inbound_session && matches!(seg.body, SegmentBody::Report(_)) {
+                saw_inbound_rs = true;
+            } else if seg.session
+                == (SessionId {
+                    originator: EngineId(1),
+                    number: 888,
+                })
+                && matches!(seg.body, SegmentBody::CancelAckReceiver)
+            {
+                saw_car = true;
+            } else if seg.session == inbound_cs_session
+                && matches!(seg.body, SegmentBody::CancelAckSender)
+            {
+                saw_cas = true;
+            }
+        }
+    }
+    assert!(
+        sent_at.elapsed() < Duration::from_secs(1),
+        "inbound RS, CAS, and non-awaited CAR must not wait for 4s half-duplex turnaround timeout"
+    );
+
+    // Inbound bundle is also delivered cleanly
+    let (_, _, rx_data) = tokio::time::timeout(Duration::from_secs(2), disp_rx.recv())
+        .await?
+        .ok_or("dispatch closed")?;
+    assert_eq!(rx_data.as_ref(), b"INBOUND-MSG");
+
+    cla.unregister().await;
+    Ok(())
+}
+
+/// AUD-05: A KISS TCP disconnect/write failure preserves un-popped outbound segments for
+/// transmission on reconnect and resets `transport_connected = false` telemetry accurately.
+#[tokio::test]
+async fn test_aud05_kiss_write_error_preserves_segment_and_resets_telemetry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+
+    let (disp_tx, _disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp_with_reconnect(
+            server_addr,
+            0,
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+        ),
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_secs(10),
+        ack_margin: Duration::from_secs(1),
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(server_addr),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+
+    // Accept connection 1, wait until driver reports transport_connected == true,
+    // then drop sock1 to provoke EOF disconnect.
+    let (sock1, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+    let mut saw_connected = false;
+    for _ in 0..40 {
+        if cla.telemetry_snapshot().await.transport_connected {
+            saw_connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_connected,
+        "driver must report transport_connected = true"
+    );
+    drop(sock1);
+
+    let mut saw_disconnected = false;
+    for _ in 0..40 {
+        let snap = cla.telemetry_snapshot().await;
+        if !snap.transport_connected && snap.last_error.is_some() {
+            saw_disconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_disconnected,
+        "telemetry must reset transport_connected to false and populate last_error on disconnect"
+    );
+
+    // Enqueue a bundle while disconnected; on connection 2 the queued frame must arrive intact
+    let bid = create_test_bundle_id("aud05-reconnect");
+    let mut stream = Bytes::from_static(b"PRESERVED-PAYLOAD");
+    assert!(matches!(
+        cla.forward(None, &ClaAddress::Tcp(server_addr), &bid, 17, &mut stream)
+            .await?,
+        ForwardBundleResult::Accepted
+    ));
+
+    let (mut sock2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), sock2.read(&mut buf)).await??;
+    let (frame, _) = decode_frame(&buf[..n])?.ok_or("expected frame on reconnect")?;
+    let (seg, _) = LtpSegment::parse(&frame.payload)?;
+    match seg.body {
+        SegmentBody::Data(ds) => assert_eq!(ds.data, b"PRESERVED-PAYLOAD"),
+        other => panic!("expected DataSegment, got {other:?}"),
+    }
+
+    cla.unregister().await;
+    Ok(())
+}
+
+/// AUD-09: Corrupt or unwritable `session_state_dir` MUST fail closed on startup and mid-run
+/// block reservation instead of silently falling back to in-memory `SessionId = 1`.
+#[tokio::test]
+async fn test_aud09_fail_closed_on_session_state_open_and_reserve_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "dtnpm_ltp_aud09_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // 1. Corrupt state file on startup -> driver fails closed (never falls back to SessionId = 1)
+    let corrupt_dir = TempDir::new("corrupt_startup");
+    std::fs::write(
+        corrupt_dir.0.join("ltp_session_engine_1.state"),
+        "corrupt-non-numeric\n",
+    )?;
+    let (disp_tx, _disp_rx) = mpsc::channel(4);
+    let (outc_tx, _outc_rx) = mpsc::channel(4);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+    let cla_corrupt = LtpCla::new(Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse()?,
+        },
+        session_state_dir: Some(corrupt_dir.0.clone()),
+        ..Default::default()
+    });
+    cla_corrupt.on_register(sink, &[], None).await;
+    assert!(
+        cla_corrupt.local_addr().await.is_err(),
+        "CLA must refuse to start when persistent session state file is corrupt"
+    );
+    let corrupt_snap = cla_corrupt.telemetry_snapshot().await;
+    assert!(
+        corrupt_snap
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("persistence")),
+        "startup telemetry_snapshot().last_error must expose persistence failure, got {:?}",
+        corrupt_snap.last_error
+    );
+    let bid = create_test_bundle_id("aud09-corrupt");
+    let mut s = Bytes::from_static(b"fail");
+    assert!(
+        cla_corrupt
+            .forward(
+                None,
+                &engine_id_to_cla_address(EngineId(2)),
+                &bid,
+                4,
+                &mut s
+            )
+            .await
+            .is_err(),
+        "forward must fail closed when driver refused startup"
+    );
+
+    // 2. Mid-run block reservation failure -> Forward refuses transmission (fail-closed)
+    let live_dir = TempDir::new("midrun_reserve");
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let (disp_tx2, _disp_rx2) = mpsc::channel(4);
+    let (outc_tx2, _outc_rx2) = mpsc::channel(4);
+    let sink2 = Box::new(MockSink {
+        dispatches: disp_tx2,
+        outcomes: outc_tx2,
+    });
+    let cla_live = LtpCla::new(Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse()?,
+        },
+        session_state_dir: Some(live_dir.0.clone()),
+        session_block_size: 1, // Exhausts reserved block after 1 bundle
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(peer_sock.local_addr()?),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    cla_live.on_register(sink2, &[], None).await;
+
+    // Bundle 1 consumes the single pre-reserved session ID (succeeds)
+    let b1 = create_test_bundle_id("aud09-ok");
+    let mut s1 = Bytes::from_static(b"OK1");
+    assert!(matches!(
+        cla_live
+            .forward(
+                None,
+                &engine_id_to_cla_address(EngineId(2)),
+                &b1,
+                3,
+                &mut s1
+            )
+            .await?,
+        ForwardBundleResult::Accepted
+    ));
+
+    // Destroy the state directory and replace it with a regular file so the next atomic
+    // block reservation fails on disk.
+    std::fs::remove_dir_all(&live_dir.0)?;
+    std::fs::write(&live_dir.0, b"blocker")?;
+
+    // Bundle 2 requires reserving the next block -> MUST fail closed with an error!
+    let b2 = create_test_bundle_id("aud09-fail");
+    let mut s2 = Bytes::from_static(b"FAIL2");
+    let forward_res = cla_live
+        .forward(
+            None,
+            &engine_id_to_cla_address(EngineId(2)),
+            &b2,
+            5,
+            &mut s2,
+        )
+        .await;
+    assert!(
+        forward_res.is_err(),
+        "forward must refuse transmission when persistent session block reservation fails"
+    );
+    let snap = cla_live.telemetry_snapshot().await;
+    assert!(
+        snap.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("persistence")),
+        "telemetry last_error must record persistence failure, got {:?}",
+        snap.last_error
+    );
+
+    cla_live.unregister().await;
+    let _ = std::fs::remove_file(&live_dir.0);
+    Ok(())
+}
+
+/// AUD-10: `LtpDriverSnapshot::rtx_count` increments when the LTP engine retransmits segments.
+#[tokio::test]
+async fn test_aud10_driver_snapshot_rtx_count_increments_on_retransmission()
+-> Result<(), Box<dyn std::error::Error>> {
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let (disp_tx, _disp_rx) = mpsc::channel(4);
+    let (outc_tx, mut outc_rx) = mpsc::channel(4);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::Udp {
+            bind_addr: "127.0.0.1:0".parse()?,
+        },
+        max_segment_payload_len: 1024,
+        rtt: Duration::from_millis(30),
+        ack_margin: Duration::from_millis(10),
+        checkpoint_rtx_limit: 5,
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(peer_sock.local_addr()?),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+    let local_addr = cla.local_addr().await?;
+
+    assert_eq!(cla.telemetry_snapshot().await.rtx_count, 0);
+
+    let bid = create_test_bundle_id("aud10-rtx");
+    let mut s = Bytes::from_static(b"RTX-TEST");
+    assert!(matches!(
+        cla.forward(
+            None,
+            &engine_id_to_cla_address(EngineId(2)),
+            &bid,
+            8,
+            &mut s
+        )
+        .await?,
+        ForwardBundleResult::Accepted
+    ));
+
+    // Receive and DROP the initial CP so the sender timer expires and retransmits
+    let mut buf = [0u8; 1024];
+    let (_n1, _) =
+        tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf)).await??;
+
+    // Receive retransmitted CP and acknowledge it with RS
+    let (n2, _) =
+        tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf)).await??;
+    let (cp_seg, _) = LtpSegment::parse(&buf[..n2])?;
+    let cp_serial = match cp_seg.body {
+        SegmentBody::Data(ds) => ds.kind.checkpoint().ok_or("expected CP")?.serial.get(),
+        _ => return Err("expected DataSegment".into()),
+    };
+
+    let rs = LtpSegment {
+        session: cp_seg.session,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Report(ReportSegment {
+            report_serial: NonZeroU64::MIN,
+            checkpoint_serial: cp_serial,
+            upper_bound: 8,
+            lower_bound: 0,
+            claims: vec![ReceptionClaim {
+                offset: 0,
+                length: 8,
+            }],
+        }),
+    }
+    .encode_to_vec();
+    peer_sock.send_to(&rs, local_addr).await?;
+
+    let (_, outcome) = tokio::time::timeout(Duration::from_secs(2), outc_rx.recv())
+        .await?
+        .ok_or("outcome closed")?;
+    assert_eq!(outcome, TransferOutcome::Completed);
+
+    let snap = cla.telemetry_snapshot().await;
+    assert!(
+        snap.rtx_count >= 1,
+        "LtpDriverSnapshot::rtx_count must reflect retransmissions (got {})",
+        snap.rtx_count
+    );
+
+    cla.unregister().await;
+    Ok(())
+}
+
+/// AUD-10 / H1: Multi-chunk oversized KISS frames split across TCP reads MUST discard the
+/// entire remainder through the closing FEND so an attacker cannot smuggle the tail as a new frame.
+#[tokio::test]
+async fn test_aud10_oversized_split_kiss_frame_blocks_tail_smuggling()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server_addr = listener.local_addr()?;
+
+    let (disp_tx, mut disp_rx) = mpsc::channel(16);
+    let (outc_tx, _outc_rx) = mpsc::channel(16);
+    let sink = Box::new(MockSink {
+        dispatches: disp_tx,
+        outcomes: outc_tx,
+    });
+
+    // Small max_block_size -> max_kiss_frame_size is clamped to 4096 bytes
+    let cfg = Config {
+        engine_id: EngineId(1),
+        transport: TransportMode::kiss_tcp(server_addr, 0),
+        max_block_size: 1024,
+        max_segment_payload_len: 512,
+        peers: vec![PeerEntry {
+            engine_id: EngineId(2),
+            address: Some(server_addr),
+            node_id: None,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cla = LtpCla::new(cfg);
+    cla.on_register(sink, &[], None).await;
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+
+    // Write #1: start of oversized frame (> 4096 bytes) WITHOUT closing FEND
+    let mut chunk1 = Vec::with_capacity(4200);
+    chunk1.push(hardy_ltp::kiss::FEND);
+    chunk1.push(0x00); // KISS Port 0 Data
+    chunk1.extend_from_slice(&vec![0x41u8; 4150]);
+    stream.write_all(&chunk1).await?;
+    stream.flush().await?;
+
+    // Give driver time to read chunk1 and hit FrameTooLarge without a closing FEND
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Write #2: tail of the oversized frame crafted to look like `[0x00, <valid GreenEob>, FEND]`
+    // followed immediately by a genuinely separate valid KISS frame!
+    let smuggled_seg = LtpSegment {
+        session: SessionId {
+            originator: EngineId(2),
+            number: 666,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"SMUGGLED-TAIL",
+        }),
+    }
+    .encode_to_vec();
+    let mut chunk2 = Vec::new();
+    // Tail of the oversized frame (NO leading FEND): must be discarded through its closing FEND!
+    chunk2.push(0x00);
+    hardy_ltp::kiss::escape(&smuggled_seg, &mut chunk2);
+    chunk2.push(hardy_ltp::kiss::FEND);
+
+    // Legitimate next frame after the closing FEND
+    let legit_seg = LtpSegment {
+        session: SessionId {
+            originator: EngineId(2),
+            number: 777,
+        },
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind: DataSegKind::GreenEob,
+            data: b"LEGIT-NEXT-FRAME",
+        }),
+    }
+    .encode_to_vec();
+    encode_frame(0, KissCommand::Data, &legit_seg, &mut chunk2);
+
+    stream.write_all(&chunk2).await?;
+    stream.flush().await?;
+
+    // Driver MUST skip SMUGGLED-TAIL completely and deliver ONLY LEGIT-NEXT-FRAME
+    let (_, _, received) = tokio::time::timeout(Duration::from_secs(2), disp_rx.recv())
+        .await?
+        .ok_or("dispatch closed")?;
+    assert_eq!(
+        received.as_ref(),
+        b"LEGIT-NEXT-FRAME",
+        "oversized KISS frame tail must never be smuggled as a valid frame"
+    );
+
+    cla.unregister().await;
+    Ok(())
+}

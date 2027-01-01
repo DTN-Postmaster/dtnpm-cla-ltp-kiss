@@ -3,7 +3,7 @@
 //! All collections enforce a minimum capacity of `1` (clamping `0` to `1` without panicking) and
 //! allocate lazily so configuring a generous upper bound does not pre-allocate large buffers.
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::borrow::Borrow;
 use core::ops::RangeBounds;
 
@@ -65,6 +65,24 @@ impl<T> BoundedVecDeque<T> {
         };
         self.inner.push_back(item);
         evicted
+    }
+
+    /// Returns a reference to the oldest element at the front, or `None` if empty.
+    #[must_use]
+    pub fn front(&self) -> Option<&T> {
+        self.inner.front()
+    }
+
+    /// Returns a reference to the element at `index`, or `None` if out of bounds.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.inner.get(index)
+    }
+
+    /// Removes and returns the element at `index`, shifting subsequent elements left,
+    /// or `None` if out of bounds.
+    pub fn remove(&mut self, index: usize) -> Option<T> {
+        self.inner.remove(index)
     }
 
     /// Removes and returns the oldest element from the front, or `None` if empty.
@@ -205,6 +223,120 @@ impl<T: Ord + Clone> BoundedSet<T> {
     }
 }
 
+/// An ordered map with a hard upper bound on cardinality and deterministic FIFO eviction.
+///
+/// Backed by a [`BTreeMap`] for `O(log n)` key lookups without hash-flooding exposure,
+/// paired with a [`VecDeque`] tracking insertion order so [`Self::insert_evicting`] evicts
+/// the oldest entry deterministically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedMap<K: Ord + Clone, V> {
+    map: BTreeMap<K, V>,
+    order: VecDeque<K>,
+    capacity: usize,
+}
+
+impl<K: Ord + Clone, V> BoundedMap<K, V> {
+    /// Creates a new empty `BoundedMap` with the given maximum capacity.
+    ///
+    /// A requested capacity of `0` is clamped to `1` so the invariant `capacity >= 1` always holds.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Returns the maximum number of entries this map can hold (`>= 1`).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns the current number of entries stored in the map.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Returns `true` if the map contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Returns `true` if the map contains an entry for `key`.
+    #[must_use]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.map.contains_key(key)
+    }
+
+    /// Returns a shared reference to the value corresponding to `key`.
+    #[must_use]
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.map.get(key)
+    }
+
+    /// Returns a mutable reference to the value corresponding to `key`.
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.map.get_mut(key)
+    }
+
+    /// Inserts `(key, value)`, evicting and returning the oldest `(K, V)` entry in FIFO order
+    /// if the map is at capacity and `key` is not already present.
+    ///
+    /// If `key` is already present, its value is updated in place without changing insertion order
+    /// and `None` is returned.
+    pub fn insert_evicting(&mut self, key: K, value: V) -> Option<(K, V)> {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return None;
+        }
+        let evicted = if self.map.len() >= self.capacity {
+            self.order
+                .pop_front()
+                .and_then(|oldest| self.map.remove(&oldest).map(|v| (oldest, v)))
+        } else {
+            None
+        };
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+        evicted
+    }
+
+    /// Removes `key` from the map, returning its value if present.
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let removed = self.map.remove(key)?;
+        if let Some(pos) = self.order.iter().position(|item| item.borrow() == key) {
+            self.order.remove(pos);
+        }
+        Some(removed)
+    }
+
+    /// Removes all entries from the map while preserving its configured capacity.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +423,64 @@ mod tests {
         assert!(s.is_empty());
         assert_eq!(s.order.len(), 0);
         assert_eq!(s.capacity(), 3);
+    }
+
+    #[test]
+    fn test_bounded_map_fifo_eviction_and_updates() {
+        let mut m = BoundedMap::new(0);
+        assert_eq!(m.capacity(), 1);
+        assert!(m.is_empty());
+        assert_eq!(m.insert_evicting(1u64, "a"), None);
+        assert_eq!(m.insert_evicting(2u64, "b"), Some((1, "a")));
+        assert_eq!(m.get(&2), Some(&"b"));
+
+        let mut m2 = BoundedMap::new(3);
+        assert_eq!(m2.insert_evicting(10, 100), None);
+        assert_eq!(m2.insert_evicting(20, 200), None);
+        assert_eq!(m2.insert_evicting(30, 300), None);
+
+        // Updating an existing key must not evict or grow order deque.
+        assert_eq!(m2.insert_evicting(20, 250), None);
+        assert_eq!(m2.len(), 3);
+        assert_eq!(m2.order.len(), 3);
+        assert_eq!(m2.get(&20), Some(&250));
+
+        // Mutating in place via get_mut.
+        if let Some(v) = m2.get_mut(&20) {
+            *v = 275;
+        }
+        assert_eq!(m2.get(&20), Some(&275));
+
+        // Evicts 10 (oldest).
+        assert_eq!(m2.insert_evicting(40, 400), Some((10, 100)));
+        assert!(!m2.contains_key(&10));
+        assert_eq!(m2.get(&40), Some(&400));
+
+        // Removing 20 makes 30 next to evict.
+        assert_eq!(m2.remove(&20), Some(275));
+        assert_eq!(m2.insert_evicting(50, 500), None);
+        assert_eq!(m2.insert_evicting(60, 600), Some((30, 300)));
+        assert_eq!(m2.len(), 3);
+        assert_eq!(m2.map.len(), m2.order.len());
+
+        m2.clear();
+        assert!(m2.is_empty());
+        assert_eq!(m2.order.len(), 0);
+        assert_eq!(m2.capacity(), 3);
+    }
+
+    #[test]
+    fn test_bounded_vec_deque_front_get_remove() {
+        let mut q = BoundedVecDeque::new(4);
+        assert_eq!(q.front(), None);
+        assert!(q.push_back_or_drop(10));
+        assert!(q.push_back_or_drop(20));
+        assert!(q.push_back_or_drop(30));
+        assert_eq!(q.front(), Some(&10));
+        assert_eq!(q.get(1), Some(&20));
+        assert_eq!(q.get(3), None);
+        assert_eq!(q.remove(1), Some(20));
+        assert_eq!(q.remove(5), None);
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![10, 30]);
     }
 }

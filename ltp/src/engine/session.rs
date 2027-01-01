@@ -202,6 +202,15 @@ impl RecvSession {
         }
     }
 
+    /// Returns the number of currently unacknowledged reports tracked by this session.
+    ///
+    /// Note: [`crate::engine::Engine`] removes acknowledged reports from `reports` on `ReportAck`,
+    /// while this method also filters `!rec.acked` defensively.
+    #[must_use]
+    pub fn unacked_report_count(&self) -> usize {
+        self.reports.values().filter(|rec| !rec.acked).count()
+    }
+
     /// Returns the total number of red payload bytes currently buffered in this session
     /// (contiguous reassembly buffer plus out-of-order sparse chunks).
     #[must_use]
