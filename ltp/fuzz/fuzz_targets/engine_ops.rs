@@ -49,6 +49,24 @@ fn assert_engine_invariants(engine: &Engine) {
         engine.max_active_report_serials_seen(),
         cfg.max_report_serials_seen.max(1)
     );
+    assert!(
+        engine.active_send_sessions() <= cfg.max_send_sessions.max(1),
+        "active_send_sessions ({}) exceeded max_send_sessions ({})",
+        engine.active_send_sessions(),
+        cfg.max_send_sessions.max(1)
+    );
+    assert!(
+        engine.notices_len() <= cfg.max_notices.max(1),
+        "notices_len ({}) exceeded max_notices ({})",
+        engine.notices_len(),
+        cfg.max_notices.max(1)
+    );
+    assert!(
+        engine.learned_peer_timings_len() <= cfg.max_peer_timings.max(1),
+        "learned_peer_timings_len ({}) exceeded max_peer_timings ({})",
+        engine.learned_peer_timings_len(),
+        cfg.max_peer_timings.max(1)
+    );
 }
 
 fuzz_target!(|ops: Vec<EngineOp>| {

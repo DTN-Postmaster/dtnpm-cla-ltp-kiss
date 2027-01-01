@@ -19,7 +19,7 @@ use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
 use hardy_ltp::bounded::BoundedMap;
 use hardy_ltp::engine::{Engine, EngineConfig, Notice};
-use hardy_ltp::kiss::{Command, FEND, decode_frame_with_limit, encode_frame};
+use hardy_ltp::kiss::{Command, FEND, decode_next_with_limit, encode_frame};
 use hardy_ltp::segment::{Extension, Segment};
 use hardy_ltp::types::{EngineId, SessionId};
 
@@ -1321,11 +1321,11 @@ impl Driver {
                                                     offset = kiss_accumulator.len();
                                                     break;
                                                 }
-                                                match decode_frame_with_limit(
+                                                match decode_next_with_limit(
                                                     &kiss_accumulator[offset..],
                                                     max_kiss_frame_size,
                                                 ) {
-                                                    Ok(Some((frame, consumed))) => {
+                                                    Ok((Some(frame), consumed)) => {
                                                         offset += consumed;
                                                         if frame.port != port {
                                                             continue;
@@ -1417,7 +1417,10 @@ impl Driver {
                                                             let _ = self.telemetry_tx.send(st);
                                                         }
                                                     }
-                                                    Ok(None) => break,
+                                                    Ok((None, consumed)) => {
+                                                        offset += consumed;
+                                                        break;
+                                                    }
                                                     Err(err) => {
                                                         warn!(
                                                             "KISS frame decode error: {err}; resyncing to next FEND"

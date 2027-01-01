@@ -39,6 +39,9 @@ pub enum Error {
     TruncatedEscape,
 
     /// A frame contained no data (not even a command byte).
+    ///
+    /// Note: [`decode_frame`] and [`decode_next_with_limit`] automatically skip empty
+    /// inter-frame `FEND` sequences during stream resynchronization.
     #[error("empty KISS frame")]
     EmptyFrame,
 
@@ -308,12 +311,9 @@ pub fn decode_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>> {
 /// Attempts to decode one KISS frame from a byte buffer, enforcing a pre-allocation
 /// cap of `max_frame_size` unescaped payload bytes.
 ///
-/// The candidate frame is pre-scanned without allocating heap memory so oversized
-/// frames (including unterminated streams lacking a closing `FEND`) are rejected
-/// with [`Error::FrameTooLarge`] before any payload vector is allocated.
-///
-/// Leading `FEND` bytes or empty/corrupted terminated frames are automatically skipped
-/// and consumed to ensure stream resynchronization over noisy links.
+/// For streaming callers that accumulate bytes in a buffer, prefer [`decode_next_with_limit`]
+/// so leading `FEND` runs and terminated corrupted frames can be drained immediately even when
+/// no complete valid frame is ready yet (avoiding `O(N²)` rescans under radio noise).
 ///
 /// # Errors
 ///
@@ -322,6 +322,27 @@ pub fn decode_frame_with_limit(
     buf: &[u8],
     max_frame_size: usize,
 ) -> Result<Option<(Frame, usize)>> {
+    match decode_next_with_limit(buf, max_frame_size)? {
+        (Some(frame), consumed) => Ok(Some((frame, consumed))),
+        (None, _) => Ok(None),
+    }
+}
+
+/// Streaming KISS frame decoder enforcing a pre-allocation cap of `max_frame_size`
+/// unescaped payload bytes.
+///
+/// Always returns `(maybe_frame, consumed_bytes)` so streaming callers can drain
+/// `consumed_bytes` from their accumulator even when `maybe_frame` is `None`:
+/// - Leading redundant `FEND` delimiters and terminated corrupted frames are consumed
+///   immediately, preventing `O(N²)` rescans and buffer exhaustion under radio noise.
+/// - When a partial valid frame is in progress, its single opening `FEND` (if present)
+///   and partial body are preserved in the unconsumed suffix.
+///
+/// # Errors
+///
+/// Returns [`Error::FrameTooLarge`] if the unescaped payload exceeds `max_frame_size`
+/// (detected before any payload allocation, including for unterminated oversize frames).
+pub fn decode_next_with_limit(buf: &[u8], max_frame_size: usize) -> Result<(Option<Frame>, usize)> {
     let mut base = 0;
     while base < buf.len() {
         let cur = &buf[base..];
@@ -332,10 +353,14 @@ pub fn decode_frame_with_limit(
         }
 
         if start_idx >= cur.len() {
-            return Ok(None);
+            // Buffer ends with pure FEND delimiters: all of them can be drained immediately.
+            return Ok((None, base + start_idx));
         }
 
         let remaining = &cur[start_idx..];
+        // Bytes that can be drained if this frame is incomplete: everything skipped before
+        // this frame plus any redundant leading FENDs (preserving at most one opening FEND).
+        let drainable_prefix = base + start_idx.saturating_sub(1);
 
         // Pre-scan without allocating: validate escapes, measure unescaped payload size,
         // and reject oversize frames immediately (even before a closing FEND arrives).
@@ -361,7 +386,7 @@ pub fn decode_frame_with_limit(
                     if have_cmd && unescaped_len >= max_frame_size {
                         return Err(Error::FrameTooLarge { max_frame_size });
                     }
-                    return Ok(None);
+                    return Ok((None, drainable_prefix));
                 }
                 let nb = remaining[next_idx];
                 match nb {
@@ -415,12 +440,12 @@ pub fn decode_frame_with_limit(
             if remaining.len() > max_raw_frame {
                 return Err(Error::FrameTooLarge { max_frame_size });
             }
-            return Ok(None);
+            return Ok((None, drainable_prefix));
         }
 
         let Some(end_pos) = end_offset else {
             // No closing FEND yet, and unescaped length is within limit: await more bytes.
-            return Ok(None);
+            return Ok((None, drainable_prefix));
         };
 
         let total_consumed = base + start_idx + end_pos + 1;
@@ -437,17 +462,17 @@ pub fn decode_frame_with_limit(
         let port = (cmd_byte >> 4) & 0x0F;
         let command = Command::from(cmd_byte & 0x0F);
 
-        return Ok(Some((
-            Frame {
+        return Ok((
+            Some(Frame {
                 port,
                 command,
                 payload,
-            },
+            }),
             total_consumed,
-        )));
+        ));
     }
 
-    Ok(None)
+    Ok((None, base))
 }
 
 #[cfg(test)]
@@ -596,5 +621,32 @@ mod tests {
         // Standalone truncated FESC+FEND frame with no trailing frame returns Ok(None).
         let solo = alloc::vec![FEND, 0x00, 0xAA, FESC, FEND];
         assert_eq!(decode_frame(&solo), Ok(None));
+    }
+
+    #[test]
+    fn decode_next_with_limit_reports_consumed_noise_prefix() {
+        // Pure FEND flood is completely consumed so streaming callers drain it immediately.
+        let fends = alloc::vec![FEND; 64];
+        assert_eq!(decode_next_with_limit(&fends, 1024), Ok((None, 64)));
+
+        // Terminated corrupted frame is completely consumed.
+        let corrupt = alloc::vec![FEND, 0x00, FESC, 0x00, FEND];
+        assert_eq!(
+            decode_next_with_limit(&corrupt, 1024),
+            Ok((None, corrupt.len()))
+        );
+
+        // Terminated corrupted frame followed by a partial valid frame consumes only the corrupt prefix.
+        let mut mixed = corrupt.clone();
+        mixed.extend_from_slice(&[FEND, 0x00, 0x42]);
+        assert_eq!(
+            decode_next_with_limit(&mixed, 1024),
+            Ok((None, corrupt.len()))
+        );
+
+        // Redundant FEND run before a partial valid frame drains all but one opening FEND.
+        let mut redundant = alloc::vec![FEND; 16];
+        redundant.extend_from_slice(&[0x00, 0x42]);
+        assert_eq!(decode_next_with_limit(&redundant, 1024), Ok((None, 15)));
     }
 }

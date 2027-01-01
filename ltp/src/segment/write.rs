@@ -2,15 +2,17 @@
 
 use alloc::vec::Vec;
 
-use super::{Extension, ReportSegment, Segment, SegmentBody};
+use super::{
+    Extension, ReportSegment, Segment, SegmentBody, base_header_and_ext_len, clamp_extensions,
+};
 use crate::sdnv;
 
 impl Segment<'_> {
     /// Serializes this segment into its canonical wire binary format.
     #[must_use]
     pub fn encode_to_vec(&self) -> Vec<u8> {
-        let header = &self.header_ext[..self.header_ext.len().min(15)];
-        let trailer = &self.trailer_ext[..self.trailer_ext.len().min(15)];
+        let header = clamp_extensions(&self.header_ext);
+        let trailer = clamp_extensions(&self.trailer_ext);
 
         let mut out = Vec::with_capacity(self.exact_encoded_len(header, trailer));
 
@@ -33,38 +35,40 @@ impl Segment<'_> {
         out
     }
 
-    /// Computes the exact encoded wire length in octets.
+    /// Computes the exact encoded wire length in octets (clamping extensions to 15,
+    /// matching [`Self::encode_to_vec`]).
     #[must_use]
     pub fn exact_encoded_len(&self, header: &[Extension<'_>], trailer: &[Extension<'_>]) -> usize {
-        let mut len = 1; // Control byte
-        len += sdnv::encoded_len(self.session.originator.0);
-        len += sdnv::encoded_len(self.session.number);
-        len += 1; // Extension counts byte
+        let header = clamp_extensions(header);
+        let trailer = clamp_extensions(trailer);
 
-        for e in header.iter().chain(trailer) {
-            len += 1 + sdnv::encoded_len(e.value.len() as u64) + e.value.len();
+        if let SegmentBody::Data(ds) = &self.body {
+            return super::DataSegment::fixed_header_overhead(
+                self.session,
+                ds.client_service,
+                ds.offset,
+                ds.kind,
+                header,
+                trailer,
+            )
+            .saturating_add(sdnv::encoded_len(ds.data.len() as u64))
+            .saturating_add(ds.data.len());
         }
 
-        len += match &self.body {
-            SegmentBody::Data(ds) => {
-                let mut dlen = sdnv::encoded_len(ds.client_service)
-                    + sdnv::encoded_len(ds.offset)
-                    + sdnv::encoded_len(ds.data.len() as u64)
-                    + ds.data.len();
-                if let Some(cp) = ds.kind.checkpoint() {
-                    dlen +=
-                        sdnv::encoded_len(cp.serial.get()) + sdnv::encoded_len(cp.report_serial);
-                }
-                dlen
-            }
+        let len = base_header_and_ext_len(self.session, header, trailer);
+
+        let body_len = match &self.body {
+            SegmentBody::Data(_) => 0,
             SegmentBody::Report(rs) => {
                 let mut rlen = sdnv::encoded_len(rs.report_serial.get())
-                    + sdnv::encoded_len(rs.checkpoint_serial)
-                    + sdnv::encoded_len(rs.upper_bound)
-                    + sdnv::encoded_len(rs.lower_bound)
-                    + sdnv::encoded_len(rs.claims.len() as u64);
+                    .saturating_add(sdnv::encoded_len(rs.checkpoint_serial))
+                    .saturating_add(sdnv::encoded_len(rs.upper_bound))
+                    .saturating_add(sdnv::encoded_len(rs.lower_bound))
+                    .saturating_add(sdnv::encoded_len(rs.claims.len() as u64));
                 for claim in &rs.claims {
-                    rlen += sdnv::encoded_len(claim.offset) + sdnv::encoded_len(claim.length);
+                    rlen = rlen
+                        .saturating_add(sdnv::encoded_len(claim.offset))
+                        .saturating_add(sdnv::encoded_len(claim.length));
                 }
                 rlen
             }
@@ -73,7 +77,7 @@ impl Segment<'_> {
             SegmentBody::CancelAckSender | SegmentBody::CancelAckReceiver => 0,
         };
 
-        len
+        len.saturating_add(body_len)
     }
 }
 

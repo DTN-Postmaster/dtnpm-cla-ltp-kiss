@@ -349,3 +349,103 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn test_max_payload_for_mtu_boundary_usize_max_no_overflow() {
+    let session = SessionId {
+        originator: EngineId(1),
+        number: 1,
+    };
+    let kind = DataSegKind::Red;
+
+    for mtu in [usize::MAX, usize::MAX - 1, usize::MAX - 10] {
+        let fixed = DataSegment::fixed_header_overhead(session, 1, 0, kind, &[], &[]);
+        let max_p = DataSegment::max_payload_for_mtu(mtu, session, 1, 0, kind, &[], &[])
+            .expect("usize::MAX MTU must not overflow or fail");
+        let wire_len = fixed
+            .checked_add(sdnv::encoded_len(max_p as u64))
+            .and_then(|v| v.checked_add(max_p))
+            .expect("wire_len must fit in usize");
+        assert!(wire_len <= mtu);
+        assert!(
+            max_p
+                .checked_add(1)
+                .and_then(|p1| fixed
+                    .checked_add(sdnv::encoded_len(p1 as u64))?
+                    .checked_add(p1))
+                .is_none_or(|len| len > mtu)
+        );
+    }
+
+    // More than 15 extensions must be clamped identically to Segment::encode_to_vec
+    let exts = vec![
+        Extension {
+            tag: 0x01,
+            value: b"ab",
+        };
+        20
+    ];
+    let overhead_20 = DataSegment::fixed_header_overhead(session, 1, 0, kind, &exts, &[]);
+    let overhead_15 = DataSegment::fixed_header_overhead(session, 1, 0, kind, &exts[..15], &[]);
+    assert_eq!(overhead_20, overhead_15);
+
+    // Segment::exact_encoded_len must agree with Segment::encode_to_vec for >15 extensions
+    let data_seg = Segment {
+        session,
+        header_ext: exts.clone(),
+        trailer_ext: exts.clone(),
+        body: SegmentBody::Data(DataSegment {
+            client_service: 1,
+            offset: 0,
+            kind,
+            data: b"payload",
+        }),
+    };
+    assert_eq!(
+        data_seg.exact_encoded_len(&data_seg.header_ext, &data_seg.trailer_ext),
+        data_seg.encode_to_vec().len()
+    );
+
+    let ra_seg = Segment {
+        session,
+        header_ext: exts.clone(),
+        trailer_ext: exts,
+        body: SegmentBody::ReportAck { report_serial: 42 },
+    };
+    assert_eq!(
+        ra_seg.exact_encoded_len(&ra_seg.header_ext, &ra_seg.trailer_ext),
+        ra_seg.encode_to_vec().len()
+    );
+}
+
+#[test]
+fn test_max_payload_for_mtu_exact_at_multibyte_sdnv_boundaries() {
+    let session = SessionId {
+        originator: EngineId(1),
+        number: 1,
+    };
+    let kind = DataSegKind::Red;
+    let fixed = DataSegment::fixed_header_overhead(session, 1, 0, kind, &[], &[]);
+
+    let boundary_availables: Vec<usize> = (128..=131)
+        .chain(16_383..=16_388)
+        .chain(2_097_151..=2_097_157)
+        .collect();
+
+    for available in boundary_availables {
+        let mtu = fixed + available;
+        let max_p = DataSegment::max_payload_for_mtu(mtu, session, 1, 0, kind, &[], &[])
+            .expect("boundary MTU must succeed");
+        let wire_len = fixed + sdnv::encoded_len(max_p as u64) + max_p;
+        assert!(
+            wire_len <= mtu,
+            "available={available}: wire_len {wire_len} exceeded mtu {mtu}"
+        );
+        let next_p = max_p + 1;
+        let next_wire_len = fixed + sdnv::encoded_len(next_p as u64) + next_p;
+        assert!(
+            next_wire_len > mtu,
+            "available={available}: max_p={max_p} was off-by-one (next_p={next_p} fits in {next_wire_len} <= {mtu})"
+        );
+    }
+}

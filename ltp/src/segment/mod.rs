@@ -74,6 +74,31 @@ pub struct DataSegment<'a> {
     pub data: &'a [u8],
 }
 
+pub(super) fn clamp_extensions<'a>(exts: &'a [Extension<'a>]) -> &'a [Extension<'a>] {
+    exts.get(..15).unwrap_or(exts)
+}
+
+pub(super) fn base_header_and_ext_len(
+    session: SessionId,
+    header_ext: &[Extension<'_>],
+    trailer_ext: &[Extension<'_>],
+) -> usize {
+    let mut len: usize = 1; // Control byte
+    len = len.saturating_add(crate::sdnv::encoded_len(session.originator.0));
+    len = len.saturating_add(crate::sdnv::encoded_len(session.number));
+    len = len.saturating_add(1); // Extensions count byte
+
+    let header = clamp_extensions(header_ext);
+    let trailer = clamp_extensions(trailer_ext);
+    for e in header.iter().chain(trailer) {
+        len = len
+            .saturating_add(1)
+            .saturating_add(crate::sdnv::encoded_len(e.value.len() as u64))
+            .saturating_add(e.value.len());
+    }
+    len
+}
+
 impl<'a> DataSegment<'a> {
     /// Computes the fixed header overhead of a data segment in octets,
     /// excluding the payload length SDNV and payload bytes.
@@ -86,20 +111,13 @@ impl<'a> DataSegment<'a> {
         header_ext: &[Extension<'_>],
         trailer_ext: &[Extension<'_>],
     ) -> usize {
-        let mut len = 1; // Control byte
-        len += crate::sdnv::encoded_len(session.originator.0);
-        len += crate::sdnv::encoded_len(session.number);
-        len += 1; // Extensions count byte
-
-        for e in header_ext.iter().chain(trailer_ext) {
-            len += 1 + crate::sdnv::encoded_len(e.value.len() as u64) + e.value.len();
-        }
-
-        len += crate::sdnv::encoded_len(client_service);
-        len += crate::sdnv::encoded_len(offset);
+        let mut len = base_header_and_ext_len(session, header_ext, trailer_ext);
+        len = len.saturating_add(crate::sdnv::encoded_len(client_service));
+        len = len.saturating_add(crate::sdnv::encoded_len(offset));
         if let Some(cp) = kind.checkpoint() {
-            len += crate::sdnv::encoded_len(cp.serial.get())
-                + crate::sdnv::encoded_len(cp.report_serial);
+            len = len
+                .saturating_add(crate::sdnv::encoded_len(cp.serial.get()))
+                .saturating_add(crate::sdnv::encoded_len(cp.report_serial));
         }
         len
     }
@@ -127,7 +145,12 @@ impl<'a> DataSegment<'a> {
             header_ext,
             trailer_ext,
         );
-        let min_required = fixed + 1; // At least 1 octet for payload length SDNV (encoding 0)
+        let Some(min_required) = fixed.checked_add(1) else {
+            return Err(MtuTooSmallError {
+                mtu,
+                header_len: usize::MAX,
+            });
+        };
         if mtu < min_required {
             return Err(MtuTooSmallError {
                 mtu,
@@ -136,8 +159,16 @@ impl<'a> DataSegment<'a> {
         }
         let available = mtu - fixed;
         let mut p = available.saturating_sub(1);
-        while p + crate::sdnv::encoded_len(p as u64) > available {
-            p = available - crate::sdnv::encoded_len(p as u64);
+        while p.saturating_add(crate::sdnv::encoded_len(p as u64)) > available {
+            p = available.saturating_sub(crate::sdnv::encoded_len(p as u64));
+        }
+        // Recover exact maximum across multi-byte SDNV tier transitions (e.g. available = 2^(7k) + 1).
+        while let Some(next_p) = p.checked_add(1)
+            && next_p
+                .checked_add(crate::sdnv::encoded_len(next_p as u64))
+                .is_some_and(|total| total <= available)
+        {
+            p = next_p;
         }
         Ok(p)
     }

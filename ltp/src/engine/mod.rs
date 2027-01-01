@@ -1,6 +1,6 @@
 //! Sans-I/O LTP protocol engine (RFC 5326 §6, §7, §8).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
@@ -9,19 +9,19 @@ use thiserror::Error;
 
 use crate::bounded::{BoundedMap, BoundedSet, BoundedVecDeque};
 
-use crate::segment::{
-    Checkpoint, DataSegKind, DataSegment, ParseError, ReceptionClaim, ReportSegment, Segment,
-    SegmentBody,
-};
+use crate::segment::{Checkpoint, DataSegKind, ParseError, Segment, SegmentBody};
 use crate::types::{CancelReason, EngineId, SessionId};
 
+mod cancel_timers;
 pub mod config;
+mod receiver;
+mod sender;
 pub mod session;
 pub mod timer;
 
 pub use config::{EngineConfig, PeerTiming};
-use session::{CheckpointRecord, RecvSession, ReportRecord, SendSession};
-use timer::{TimerKey, TimerKind, TimerTable};
+use session::{RecvSession, SendSession};
+use timer::{TimerKey, TimerTable};
 
 /// Errors returned by the LTP engine.
 #[derive(Debug, PartialEq, Eq, Error)]
@@ -45,6 +45,10 @@ pub enum Error {
     /// Outbound data queue lacks capacity to enqueue all segments of the requested block atomically.
     #[error("outbound data queue full: needed {needed} segments, only {available} available")]
     OutboundQueueFull { needed: usize, available: usize },
+
+    /// Active send sessions have reached the configured `max_send_sessions` limit.
+    #[error("maximum active send sessions reached ({max_send_sessions})")]
+    MaxSendSessionsReached { max_send_sessions: usize },
 }
 
 /// Specialized Result for engine operations.
@@ -97,14 +101,29 @@ const SESSION_HISTORY_CAPACITY: usize = 1024;
 const MAX_CTRL_QUEUE_RESERVE: usize = 256;
 
 /// Metadata retained for recently closed receive sessions so retransmitted checkpoints
-/// receive monotonically increasing report serials covering the full delivered red part.
+/// receive monotonically increasing report serials covering the full delivered red part,
+/// and late trailing green segments of mixed Red+Green blocks are delivered safely while
+/// rejecting green segments past EOB or overlapping the red part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ClosedRecvRecord {
-    red_part_len: u64,
-    next_report_serial: u64,
+pub(super) struct ClosedRecvRecord {
+    pub(super) red_part_len: u64,
+    pub(super) next_report_serial: u64,
+    pub(super) red_ends_block: bool,
+    pub(super) block_len: Option<u64>,
+    pub(super) max_green_end: u64,
 }
 
-fn next_nonzero_serial(cur: &mut u64) -> NonZeroU64 {
+/// Lightweight boundary metadata retained after a pure-green `GreenEob` evicts its active
+/// `RecvSession` so reordered red segments arriving later still enforce RFC 5326 §6.21
+/// `Miscolored` detection without allowing `GreenEob` floods to exhaust `max_recv_sessions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GreenEobRecord {
+    pub(super) min_green_offset: u64,
+    pub(super) max_green_end: u64,
+    pub(super) block_len: u64,
+}
+
+pub(super) fn next_nonzero_serial(cur: &mut u64) -> NonZeroU64 {
     *cur = cur.wrapping_add(1);
     if *cur == 0 {
         *cur = 1;
@@ -112,7 +131,32 @@ fn next_nonzero_serial(cur: &mut u64) -> NonZeroU64 {
     NonZeroU64::new(*cur).unwrap_or(NonZeroU64::MIN)
 }
 
-fn push_outbound_ctrl_with(
+pub(super) fn encode_plain_segment(session: SessionId, body: SegmentBody<'_>) -> Vec<u8> {
+    Segment {
+        session,
+        header_ext: Vec::new(),
+        trailer_ext: Vec::new(),
+        body,
+    }
+    .encode_to_vec()
+}
+
+pub(super) const fn red_cp_kind(is_eorp: bool, is_eob: bool, cp: Checkpoint) -> DataSegKind {
+    match (is_eorp, is_eob) {
+        (true, true) => DataSegKind::RedCpEorpEob(cp),
+        (true, false) => DataSegKind::RedCpEorp(cp),
+        (false, _) => DataSegKind::RedCp(cp),
+    }
+}
+
+pub(super) fn block_slice(block: &Bytes, offset: u64, len: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let len_usize = usize::try_from(len).ok()?;
+    let end = start.checked_add(len_usize)?;
+    block.get(start..end)
+}
+
+pub(super) fn push_outbound_ctrl_with(
     outbound_ctrl: &mut BoundedVecDeque<(EngineId, Vec<u8>)>,
     outbound_data: &BoundedVecDeque<(EngineId, Vec<u8>)>,
     max_total: usize,
@@ -125,29 +169,41 @@ fn push_outbound_ctrl_with(
     outbound_ctrl.push_back_or_drop((peer, seg))
 }
 
-fn peer_timeout_deadline_with(
-    timings: &BTreeMap<EngineId, PeerTiming>,
+pub(super) fn lookup_peer_timing(
+    configured: &BTreeMap<EngineId, PeerTiming>,
+    learned: &BoundedMap<EngineId, PeerTiming>,
+    config: &EngineConfig,
+    peer: EngineId,
+) -> PeerTiming {
+    configured
+        .get(&peer)
+        .or_else(|| learned.get(&peer))
+        .copied()
+        .unwrap_or(PeerTiming {
+            rtt_micros: config.rtt_micros,
+            ack_margin_micros: config.ack_margin_micros,
+        })
+}
+
+pub(super) fn peer_timeout_deadline_with(
+    configured: &BTreeMap<EngineId, PeerTiming>,
+    learned: &BoundedMap<EngineId, PeerTiming>,
     config: &EngineConfig,
     peer: EngineId,
     now: u64,
 ) -> u64 {
-    let timeout = timings
-        .get(&peer)
-        .map(PeerTiming::timeout_duration_micros)
-        .unwrap_or_else(|| config.rtt_micros.saturating_add(config.ack_margin_micros));
-    now.saturating_add(timeout)
+    let timing = lookup_peer_timing(configured, learned, config, peer);
+    now.saturating_add(timing.timeout_duration_micros())
 }
 
-fn update_peer_rtt_sample_with(
-    timings: &mut BTreeMap<EngineId, PeerTiming>,
+pub(super) fn update_peer_rtt_sample_with(
+    configured: &mut BTreeMap<EngineId, PeerTiming>,
+    learned: &mut BoundedMap<EngineId, PeerTiming>,
     config: &EngineConfig,
     peer: EngineId,
     sample_rtt_micros: u64,
 ) {
-    let current = timings.get(&peer).copied().unwrap_or(PeerTiming {
-        rtt_micros: config.rtt_micros,
-        ack_margin_micros: config.ack_margin_micros,
-    });
+    let current = lookup_peer_timing(configured, learned, config, peer);
     let updated_rtt = if current.rtt_micros == 0 {
         sample_rtt_micros
     } else {
@@ -157,30 +213,38 @@ fn update_peer_rtt_sample_with(
             .saturating_add(sample_rtt_micros))
             / 8
     };
-    timings.insert(
-        peer,
-        PeerTiming::new(updated_rtt, current.ack_margin_micros),
-    );
+    let updated = PeerTiming::new(updated_rtt, current.ack_margin_micros);
+    if let Some(entry) = configured.get_mut(&peer) {
+        *entry = updated;
+    } else {
+        let _ = learned.insert_evicting(peer, updated);
+    }
 }
 
 /// The sans-I/O LTP protocol engine.
 #[derive(Debug)]
 pub struct Engine {
-    config: EngineConfig,
-    next_session_number: u64,
-    send_sessions: BTreeMap<SessionId, SendSession>,
-    recv_sessions: BTreeMap<SessionId, RecvSession>,
-    total_red_bytes: usize,
-    timer_table: TimerTable,
-    closed_recv_sessions: BoundedMap<SessionId, ClosedRecvRecord>,
-    cancelled_sessions: BoundedSet<SessionId>,
+    pub(super) config: EngineConfig,
+    pub(super) next_session_number: u64,
+    pub(super) send_sessions: BTreeMap<SessionId, SendSession>,
+    pub(super) recv_sessions: BTreeMap<SessionId, RecvSession>,
+    pub(super) total_red_bytes: usize,
+    pub(super) timer_table: TimerTable,
+    pub(super) closed_recv_sessions: BoundedMap<SessionId, ClosedRecvRecord>,
+    pub(super) green_eob_sessions: BoundedMap<SessionId, GreenEobRecord>,
+    pub(super) cancelled_sessions: BoundedSet<SessionId>,
     /// High-priority control/ACK/retransmitted-checkpoint queue drained before bulk data.
-    outbound_ctrl: BoundedVecDeque<(EngineId, Vec<u8>)>,
+    pub(super) outbound_ctrl: BoundedVecDeque<(EngineId, Vec<u8>)>,
     /// Normal-priority data segment queue.
-    outbound_data: BoundedVecDeque<(EngineId, Vec<u8>)>,
-    notices: VecDeque<Notice>,
-    peer_timings: BTreeMap<EngineId, PeerTiming>,
-    rtx_count: u64,
+    pub(super) outbound_data: BoundedVecDeque<(EngineId, Vec<u8>)>,
+    /// Bounded queue of client-service notices awaiting `poll_notice()`.
+    pub(super) notices: BoundedVecDeque<Notice>,
+    pub(super) dropped_notices: u64,
+    /// Explicitly configured per-peer timings (protected from dynamic peer eviction).
+    pub(super) configured_peer_timings: BTreeMap<EngineId, PeerTiming>,
+    /// Bounded table of dynamically learned per-peer RTT estimates.
+    pub(super) learned_peer_timings: BoundedMap<EngineId, PeerTiming>,
+    pub(super) rtx_count: u64,
 }
 
 impl Engine {
@@ -191,6 +255,8 @@ impl Engine {
         let max_total = config.max_outbound_segments.max(1);
         let ctrl_reserve = Self::ctrl_reserve_for(max_total);
         let max_data = max_total.saturating_sub(ctrl_reserve).max(1);
+        let max_notices = config.max_notices.max(1);
+        let max_peer_timings = config.max_peer_timings.max(1);
         Self {
             config,
             next_session_number: initial_session,
@@ -199,11 +265,14 @@ impl Engine {
             total_red_bytes: 0,
             timer_table: TimerTable::new(),
             closed_recv_sessions: BoundedMap::new(SESSION_HISTORY_CAPACITY),
+            green_eob_sessions: BoundedMap::new(SESSION_HISTORY_CAPACITY),
             cancelled_sessions: BoundedSet::new(SESSION_HISTORY_CAPACITY),
             outbound_ctrl: BoundedVecDeque::new(max_total),
             outbound_data: BoundedVecDeque::new(max_data),
-            notices: VecDeque::new(),
-            peer_timings: BTreeMap::new(),
+            notices: BoundedVecDeque::new(max_notices),
+            dropped_notices: 0,
+            configured_peer_timings: BTreeMap::new(),
+            learned_peer_timings: BoundedMap::new(max_peer_timings),
             rtx_count: 0,
         }
     }
@@ -253,12 +322,57 @@ impl Engine {
         }
     }
 
-    fn max_total_outbound_segments(&self) -> usize {
+    pub(super) fn max_total_outbound_segments(&self) -> usize {
         self.config.max_outbound_segments.max(1)
     }
 
-    fn max_data_outbound_segments(&self) -> usize {
+    pub(super) fn max_data_outbound_segments(&self) -> usize {
         self.outbound_data.capacity()
+    }
+
+    pub(super) fn is_client_service_allowed(&self, client_service: u64) -> bool {
+        self.config
+            .allowed_client_services
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&client_service))
+    }
+
+    pub(super) fn arm_inactivity_timer(
+        &mut self,
+        session_id: SessionId,
+        is_sender: bool,
+        now: u64,
+    ) {
+        let inact = self.config.session_inactivity_timeout_micros;
+        if inact > 0 {
+            self.timer_table.set(
+                TimerKey::inactivity(session_id, is_sender),
+                now.saturating_add(inact),
+            );
+        }
+    }
+
+    pub(super) fn push_notice(&mut self, notice: Notice) {
+        if !self.notices.push_back_or_drop(notice) {
+            self.dropped_notices = self.dropped_notices.saturating_add(1);
+        }
+    }
+
+    pub(super) fn push_green_notice(
+        &mut self,
+        session: SessionId,
+        source: EngineId,
+        offset: u64,
+        data: &[u8],
+        eob: bool,
+    ) {
+        self.push_notice(Notice::GreenSegmentArrived {
+            session,
+            source,
+            offset,
+            data: data.to_vec(),
+            eob,
+        });
     }
 
     /// Aborts all active send and receive sessions and clears pending outbound segments and timers.
@@ -276,7 +390,7 @@ impl Engine {
         self.outbound_data.clear();
     }
 
-    fn remove_recv_session(&mut self, session_id: &SessionId) -> Option<RecvSession> {
+    pub(super) fn remove_recv_session(&mut self, session_id: &SessionId) -> Option<RecvSession> {
         let removed = self.recv_sessions.remove(session_id)?;
         self.total_red_bytes = self
             .total_red_bytes
@@ -284,7 +398,7 @@ impl Engine {
         Some(removed)
     }
 
-    fn push_outbound_ctrl(&mut self, peer: EngineId, seg: Vec<u8>) -> bool {
+    pub(super) fn push_outbound_ctrl(&mut self, peer: EngineId, seg: Vec<u8>) -> bool {
         let max_total = self.max_total_outbound_segments();
         push_outbound_ctrl_with(
             &mut self.outbound_ctrl,
@@ -295,11 +409,11 @@ impl Engine {
         )
     }
 
-    fn push_outbound_data(&mut self, peer: EngineId, seg: Vec<u8>) -> bool {
+    pub(super) fn push_outbound_data(&mut self, peer: EngineId, seg: Vec<u8>) -> bool {
         self.push_outbound_data_or_return(peer, seg).is_ok()
     }
 
-    fn push_outbound_data_or_return(
+    pub(super) fn push_outbound_data_or_return(
         &mut self,
         peer: EngineId,
         seg: Vec<u8>,
@@ -309,45 +423,62 @@ impl Engine {
         {
             return Err(seg);
         }
-        if self.outbound_data.push_back_or_drop((peer, seg)) {
-            Ok(())
-        } else {
-            Err(Vec::new())
-        }
+        self.outbound_data
+            .try_push_back((peer, seg))
+            .map_err(|(_, returned)| returned)
     }
 
     /// Returns the timing parameters (RTT and ACK margin) for `peer`.
     ///
-    /// If no peer-specific timing has been configured, returns the default
+    /// If no peer-specific timing has been configured or learned, returns the default
     /// parameters from [`EngineConfig`].
     #[must_use]
     pub fn peer_timing(&self, peer: EngineId) -> PeerTiming {
-        self.peer_timings.get(&peer).copied().unwrap_or(PeerTiming {
-            rtt_micros: self.config.rtt_micros,
-            ack_margin_micros: self.config.ack_margin_micros,
-        })
+        lookup_peer_timing(
+            &self.configured_peer_timings,
+            &self.learned_peer_timings,
+            &self.config,
+            peer,
+        )
     }
 
     /// Configures or dynamically updates the timing parameters for `peer` (e.g. from TVR / contact plan).
+    ///
+    /// Explicitly configured timings are stored separately from dynamically learned peer RTTs
+    /// so they cannot be evicted by dynamic peers.
     pub fn set_peer_timing(&mut self, peer: EngineId, rtt_micros: u64, ack_margin_micros: u64) {
-        self.peer_timings
+        let _ = self.learned_peer_timings.remove(&peer);
+        self.configured_peer_timings
             .insert(peer, PeerTiming::new(rtt_micros, ack_margin_micros));
     }
 
     /// Computes the timer deadline for an operation directed to `peer` starting at `now`.
     #[must_use]
     pub fn peer_timeout_deadline(&self, peer: EngineId, now: u64) -> u64 {
-        peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now)
+        peer_timeout_deadline_with(
+            &self.configured_peer_timings,
+            &self.learned_peer_timings,
+            &self.config,
+            peer,
+            now,
+        )
     }
 
     /// Updates the smoothed RTT for `peer` using an un-retransmitted RTT sample (RFC 5326 §6.7).
     pub fn update_peer_rtt_sample(&mut self, peer: EngineId, sample_rtt_micros: u64) {
         update_peer_rtt_sample_with(
-            &mut self.peer_timings,
+            &mut self.configured_peer_timings,
+            &mut self.learned_peer_timings,
             &self.config,
             peer,
             sample_rtt_micros,
         );
+    }
+
+    /// Returns the number of dynamically learned per-peer RTT timing entries currently tracked.
+    #[must_use]
+    pub fn learned_peer_timings_len(&self) -> usize {
+        self.learned_peer_timings.len()
     }
 
     /// Returns the engine configuration.
@@ -416,6 +547,18 @@ impl Engine {
         self.outbound_data.len()
     }
 
+    /// Returns the number of client-service notices currently queued awaiting `poll_notice()`.
+    #[must_use]
+    pub fn notices_len(&self) -> usize {
+        self.notices.len()
+    }
+
+    /// Returns the cumulative number of notices dropped because `notices` reached `max_notices`.
+    #[must_use]
+    pub fn dropped_notices(&self) -> u64 {
+        self.dropped_notices
+    }
+
     /// Returns the cumulative number of retransmissions performed by this engine.
     #[must_use]
     pub fn rtx_count(&self) -> u64 {
@@ -432,203 +575,33 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    /// Requests transmission of a client service data block (RFC 5326 §4.1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::BlockTooLarge`] if `block.len() > max_block_size`,
-    /// [`Error::InvalidRedLength`] if `red_len > block.len()`, or
-    /// [`Error::OutboundQueueFull`] if the outbound data queue cannot hold all
-    /// segments for this block atomically without dropping checkpoints or EOB markers.
-    pub fn request_transmission(
-        &mut self,
-        peer: EngineId,
-        client_service: u64,
-        block: Bytes,
-        red_len: u64,
-        now: u64,
-    ) -> Result<SessionId> {
-        let block_len = block.len() as u64;
-        if block_len > self.config.max_block_size {
-            return Err(Error::BlockTooLarge {
-                block_len,
-                max_block_size: self.config.max_block_size,
-            });
-        }
-        if red_len > block_len {
-            return Err(Error::InvalidRedLength { red_len, block_len });
-        }
-
-        let mtu = self.config.max_segment_payload_len.max(1);
-        let mtu_u64 = mtu as u64;
-        let red_segs = if red_len > 0 {
-            red_len.div_ceil(mtu_u64)
-        } else {
-            0
-        };
-        let green_len = block_len.saturating_sub(red_len);
-        let green_segs = if green_len > 0 {
-            green_len.div_ceil(mtu_u64)
-        } else {
-            0
-        };
-        let needed = usize::try_from(red_segs.saturating_add(green_segs)).unwrap_or(usize::MAX);
-        let avail_data = self
-            .max_data_outbound_segments()
-            .saturating_sub(self.outbound_data.len());
-        let avail_total = self
-            .max_total_outbound_segments()
-            .saturating_sub(self.outbound_len());
-        let available = avail_data.min(avail_total);
-        if needed > available {
-            return Err(Error::OutboundQueueFull { needed, available });
-        }
-
-        let session_id = SessionId {
-            originator: self.config.engine_id,
-            number: self.next_session_number,
-        };
-        self.next_session_number = self.next_session_number.wrapping_add(1);
-        if self.next_session_number == 0 {
-            self.next_session_number = 1;
-        }
-
-        let mut session = SendSession::new(
-            session_id,
-            peer,
-            client_service,
-            block.clone(),
-            red_len,
-            0,
-            now,
-        )
-        .with_max_report_serials_seen(self.config.max_report_serials_seen);
-
-        let mut offset = 0u64;
-
-        // 1. Segment Red part
-        while offset < red_len {
-            let chunk_len = (red_len - offset).min(mtu_u64) as usize;
-            let end = offset + chunk_len as u64;
-            let is_last_red = end == red_len;
-
-            let (kind, cp_rec) = if is_last_red {
-                let serial = next_nonzero_serial(&mut session.last_cp_serial);
-                let is_eob = end == block_len;
-
-                let cp = Checkpoint {
-                    serial,
-                    report_serial: 0,
-                };
-                let kind = if is_eob {
-                    DataSegKind::RedCpEorpEob(cp)
-                } else {
-                    DataSegKind::RedCpEorp(cp)
-                };
-
-                let record = CheckpointRecord {
-                    serial,
-                    report_serial: 0,
-                    offset,
-                    length: chunk_len as u64,
-                    is_eorp: true,
-                    is_eob,
-                    retries: 0,
-                    transmitted_at: now,
-                };
-
-                (kind, Some(record))
-            } else {
-                (DataSegKind::Red, None)
-            };
-
-            let seg = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body: SegmentBody::Data(DataSegment {
-                    client_service,
-                    offset,
-                    kind,
-                    data: &block[offset as usize..end as usize],
-                }),
-            };
-
-            let _ = self.push_outbound_data(peer, seg.encode_to_vec());
-
-            if let Some(record) = cp_rec {
-                session.checkpoints.insert(record.serial.get(), record);
-                let deadline =
-                    peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now);
-                self.timer_table.set(
-                    TimerKey::checkpoint(session_id, session.last_cp_serial),
-                    deadline,
-                );
-            }
-
-            offset = end;
-        }
-
-        // 2. Segment Green part (if any)
-        while offset < block_len {
-            let chunk_len = (block_len - offset).min(mtu_u64) as usize;
-            let end = offset + chunk_len as u64;
-            let is_eob = end == block_len;
-
-            let kind = if is_eob {
-                DataSegKind::GreenEob
-            } else {
-                DataSegKind::Green
-            };
-
-            let seg = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body: SegmentBody::Data(DataSegment {
-                    client_service,
-                    offset,
-                    kind,
-                    data: &block[offset as usize..end as usize],
-                }),
-            };
-
-            let _ = self.push_outbound_data(peer, seg.encode_to_vec());
-            offset = end;
-        }
-
-        session.eob_sent = true;
-
-        if session.is_complete() {
-            self.notices
-                .push_back(Notice::TransmissionSessionCompleted {
-                    session: session_id,
-                });
-        } else {
-            let inact = self.config.session_inactivity_timeout_micros;
-            if inact > 0 {
-                self.timer_table.set(
-                    TimerKey::inactivity(session_id, true),
-                    now.saturating_add(inact),
-                );
-            }
-            self.send_sessions.insert(session_id, session);
-        }
-
-        Ok(session_id)
-    }
-
     /// Returns the destination peer engine ID for an active send session, if known.
     #[must_use]
     pub fn peer_for_session(&self, session_id: &SessionId) -> Option<EngineId> {
         self.send_sessions.get(session_id).map(|s| s.peer)
     }
 
-    /// Processes an incoming raw LTP segment received from `from`.
+    /// Returns the timestamp of the earliest pending timer deadline or inactivity timeout, if any.
+    #[must_use]
+    pub fn next_timer_deadline(&self) -> Option<u64> {
+        self.timer_table.next_deadline()
+    }
+
+    /// Processes an incoming raw LTP segment received from authenticated peer `from`.
+    ///
+    /// Enforces fail-closed peer identity binding:
+    /// - Sender-originated segments (`Data`, `ReportAck`, `CancelSender`, `CancelAckReceiver`)
+    ///   are discarded unless `segment.session.originator != local_engine_id` and
+    ///   `segment.session.originator == from`.
+    /// - Receiver-originated segments (`Report`, `CancelReceiver`, `CancelAckSender`)
+    ///   are discarded unless `from != local_engine_id`,
+    ///   `segment.session.originator == local_engine_id`, and (when an active `SendSession`
+    ///   exists) `send_session.peer == from`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Parse`] if the segment format is invalid.
+    /// Returns [`Error::Parse`] if the segment format is invalid, or
+    /// [`Error::TrailingBytes`] if unparsed bytes remain after the segment.
     pub fn handle_incoming_segment(
         &mut self,
         from: EngineId,
@@ -643,38 +616,37 @@ impl Engine {
             });
         }
 
-        // Resolve effective peer engine ID from session context if available,
-        // supporting dynamic/ephemeral transport ports from known peers.
-        let effective_from = if segment.session.originator != self.config.engine_id {
-            segment.session.originator
-        } else if let Some(send_sess) = self.send_sessions.get(&segment.session) {
-            send_sess.peer
-        } else {
-            from
-        };
+        let is_valid_sender_origin = segment.session.originator != self.config.engine_id
+            && segment.session.originator == from;
+        let is_valid_receiver_reply = from != self.config.engine_id
+            && segment.session.originator == self.config.engine_id
+            && self
+                .send_sessions
+                .get(&segment.session)
+                .is_none_or(|s| s.peer == from);
 
         match segment.body {
             // RFC 5326 §3.2: Segments sent by block sender to block receiver
             SegmentBody::Data(ds) => {
-                if segment.session.originator == self.config.engine_id {
+                if !is_valid_sender_origin {
                     return Ok(());
                 }
-                self.handle_incoming_data(effective_from, segment.session, ds, now);
+                self.handle_incoming_data(from, segment.session, ds, now);
             }
             SegmentBody::ReportAck { report_serial } => {
-                if segment.session.originator == self.config.engine_id {
+                if !is_valid_sender_origin {
                     return Ok(());
                 }
                 self.handle_incoming_report_ack(segment.session, report_serial, now);
             }
             SegmentBody::CancelSender { reason } => {
-                if segment.session.originator == self.config.engine_id {
+                if !is_valid_sender_origin {
                     return Ok(());
                 }
-                self.handle_incoming_cancel(effective_from, segment.session, reason, true);
+                self.handle_incoming_cancel(from, segment.session, reason, true);
             }
             SegmentBody::CancelAckReceiver => {
-                if segment.session.originator == self.config.engine_id {
+                if !is_valid_sender_origin {
                     return Ok(());
                 }
                 self.handle_incoming_cancel_ack(segment.session, false);
@@ -682,19 +654,19 @@ impl Engine {
 
             // RFC 5326 §3.2: Segments sent by block receiver to block sender
             SegmentBody::Report(rs) => {
-                if segment.session.originator != self.config.engine_id {
+                if !is_valid_receiver_reply {
                     return Ok(());
                 }
-                self.handle_incoming_report(effective_from, segment.session, rs, now);
+                self.handle_incoming_report(from, segment.session, rs, now);
             }
             SegmentBody::CancelReceiver { reason } => {
-                if segment.session.originator != self.config.engine_id {
+                if !is_valid_receiver_reply {
                     return Ok(());
                 }
-                self.handle_incoming_cancel(effective_from, segment.session, reason, false);
+                self.handle_incoming_cancel(from, segment.session, reason, false);
             }
             SegmentBody::CancelAckSender => {
-                if segment.session.originator != self.config.engine_id {
+                if !is_valid_receiver_reply {
                     return Ok(());
                 }
                 self.handle_incoming_cancel_ack(segment.session, true);
@@ -702,1079 +674,6 @@ impl Engine {
         }
 
         Ok(())
-    }
-
-    fn handle_incoming_data(
-        &mut self,
-        from: EngineId,
-        session_id: SessionId,
-        ds: DataSegment<'_>,
-        now: u64,
-    ) {
-        if let Some(rec) = self.closed_recv_sessions.get_mut(&session_id) {
-            // Already delivered. If this is a retransmitted checkpoint, re-emit a fresh RS
-            // with a strictly monotonic report_serial covering the full delivered red part.
-            if let Some(cp) = ds.kind.checkpoint() {
-                let cp_serial = cp.serial.get();
-                let report_serial =
-                    NonZeroU64::new(rec.next_report_serial).unwrap_or(NonZeroU64::MIN);
-                let mut next_rs = report_serial.get();
-                rec.next_report_serial = next_nonzero_serial(&mut next_rs).get();
-                // Claim only the truthfully delivered red part (never trust untrusted cp_end).
-                let upper_bound = rec.red_part_len.max(1);
-                let report_seg = ReportSegment {
-                    report_serial,
-                    checkpoint_serial: cp_serial,
-                    upper_bound,
-                    lower_bound: 0,
-                    claims: alloc::vec![ReceptionClaim {
-                        offset: 0,
-                        length: upper_bound,
-                    }],
-                };
-                let wire_seg = Segment {
-                    session: session_id,
-                    header_ext: Vec::new(),
-                    trailer_ext: Vec::new(),
-                    body: SegmentBody::Report(report_seg),
-                };
-                let _ = self.push_outbound_ctrl(from, wire_seg.encode_to_vec());
-            }
-            return;
-        }
-
-        // Cancel isolation (RFC 5326 §6.16): discard segments for cancelled sessions
-        if self.cancelled_sessions.contains(&session_id) {
-            return;
-        }
-
-        let Some(seg_end) = ds.offset.checked_add(ds.data.len() as u64) else {
-            return;
-        };
-
-        // Cancel isolation: if session exists and is already cancelling, ignore data
-        if let Some(existing) = self.recv_sessions.get(&session_id) {
-            if existing.cancel_reason.is_some() {
-                return;
-            }
-        } else if self.recv_sessions.len() >= self.config.max_recv_sessions
-            || seg_end > self.config.max_block_size
-            || (ds.kind.is_red()
-                && self.total_red_bytes.saturating_add(ds.data.len())
-                    > self.config.max_total_red_bytes)
-        {
-            // DoS protection: reject new sessions when capacity, block size, or global red budget is exhausted
-            return;
-        }
-
-        let session = self
-            .recv_sessions
-            .entry(session_id)
-            .or_insert_with(|| RecvSession::new(session_id, from, ds.client_service, 0, now));
-
-        session.last_activity = now;
-        let inact = self.config.session_inactivity_timeout_micros;
-        if inact > 0 {
-            self.timer_table.set(
-                TimerKey::inactivity(session_id, false),
-                now.saturating_add(inact),
-            );
-        }
-
-        // RFC 5326 §6.2: Validate client service identifier
-        if let Some(allowed) = &self.config.allowed_client_services
-            && !allowed.contains(&ds.client_service)
-        {
-            self.initiate_cancel_receiver(session_id, from, CancelReason::Unreach, now);
-            return;
-        }
-
-        // RFC 5326 §6.21: Red/green ordering violation checks (Miscolored)
-        if ds.kind.is_red() {
-            if session.red_part_len.is_some_and(|r| seg_end > r)
-                || session.min_green_offset.is_some_and(|g| seg_end > g)
-                || (ds.kind.is_eorp() && session.red_part_len.is_some_and(|r| r != seg_end))
-            {
-                self.initiate_cancel_receiver(session_id, from, CancelReason::Miscolored, now);
-                return;
-            }
-        } else {
-            session.min_green_offset = Some(
-                session
-                    .min_green_offset
-                    .map_or(ds.offset, |m| m.min(ds.offset)),
-            );
-            if session.red_part_len.is_some_and(|r| ds.offset < r)
-                || ds.offset < session.max_red_end
-            {
-                self.initiate_cancel_receiver(session_id, from, CancelReason::Miscolored, now);
-                return;
-            }
-        }
-
-        if ds.kind.is_red() {
-            let before = session.buffered_red_bytes();
-            let remaining_budget = self
-                .config
-                .max_total_red_bytes
-                .saturating_sub(self.total_red_bytes);
-            if !session.insert_red_with_budget(
-                ds.offset,
-                ds.data,
-                self.config.max_block_size,
-                remaining_budget,
-            ) {
-                return;
-            }
-            let after = session.buffered_red_bytes();
-            self.total_red_bytes = self
-                .total_red_bytes
-                .saturating_sub(before)
-                .saturating_add(after);
-
-            if ds.kind.is_eorp() {
-                session.red_part_len = ds.offset.checked_add(ds.data.len() as u64);
-            }
-            if ds.kind.is_eob() {
-                session.block_len = ds.offset.checked_add(ds.data.len() as u64);
-                session.red_ends_block = ds.kind.is_eorp();
-            }
-
-            if let Some(cp) = ds.kind.checkpoint() {
-                let cp_serial = cp.serial.get();
-                let upper_bound = ds.offset.saturating_add(ds.data.len() as u64);
-                let eff_upper_bound = upper_bound.max(1);
-
-                if let Some(serials) = session.cp_serials_answered.get(&cp_serial).cloned() {
-                    // RFC 5326 §6.8 (b): Redundantly retransmitted checkpoint.
-                    // Re-emit previously issued RS segment(s) without resetting retry counts.
-                    let mut to_emit = Vec::new();
-                    for rs_serial in serials {
-                        if let Some(rec) = session.reports.get(&rs_serial)
-                            && !rec.acked
-                        {
-                            let wire_seg = Segment {
-                                session: session_id,
-                                header_ext: Vec::new(),
-                                trailer_ext: Vec::new(),
-                                body: SegmentBody::Report(rec.report.clone()),
-                            };
-                            to_emit.push((rs_serial, wire_seg.encode_to_vec()));
-                        }
-                    }
-                    let max_total = self.config.max_outbound_segments.max(1);
-                    let deadline =
-                        peer_timeout_deadline_with(&self.peer_timings, &self.config, from, now);
-                    for (rs_serial, encoded) in to_emit {
-                        if push_outbound_ctrl_with(
-                            &mut self.outbound_ctrl,
-                            &self.outbound_data,
-                            max_total,
-                            from,
-                            encoded,
-                        ) {
-                            self.rtx_count = self.rtx_count.saturating_add(1);
-                        }
-                        self.timer_table
-                            .set(TimerKey::report(session_id, rs_serial), deadline);
-                    }
-                } else {
-                    // Fresh checkpoint
-                    if session.unacked_report_count() >= self.config.max_reports_per_session {
-                        // RFC 5326 §6.11: Session problem limit exceeded
-                        self.initiate_cancel_receiver(session_id, from, CancelReason::Rlexc, now);
-                        return;
-                    }
-
-                    let all_runs: Vec<_> = session
-                        .red_received
-                        .runs_within(0..eff_upper_bound)
-                        .collect();
-                    let max_claims = self.config.max_claims_per_report.max(1);
-
-                    if all_runs.is_empty() {
-                        // Valid report with 0 claims (RFC 5326 §3.2.2); eff_upper_bound >= 1
-                        // ensures lower_bound < upper_bound even for 0-length CP at offset 0.
-                        let report_serial = next_nonzero_serial(&mut session.last_report_serial);
-                        let report_serial_u64 = report_serial.get();
-                        let report_seg = ReportSegment {
-                            report_serial,
-                            checkpoint_serial: cp_serial,
-                            upper_bound: eff_upper_bound,
-                            lower_bound: 0,
-                            claims: Vec::new(),
-                        };
-
-                        let wire_seg = Segment {
-                            session: session_id,
-                            header_ext: Vec::new(),
-                            trailer_ext: Vec::new(),
-                            body: SegmentBody::Report(report_seg.clone()),
-                        };
-                        let encoded = wire_seg.encode_to_vec();
-
-                        let record = ReportRecord {
-                            report: report_seg,
-                            retries: 0,
-                            acked: false,
-                            transmitted_at: now,
-                        };
-                        session.reports.insert(report_serial_u64, record);
-                        session
-                            .cp_serials_answered
-                            .insert(cp_serial, alloc::vec![report_serial_u64]);
-
-                        let max_total = self.config.max_outbound_segments.max(1);
-                        let _ = push_outbound_ctrl_with(
-                            &mut self.outbound_ctrl,
-                            &self.outbound_data,
-                            max_total,
-                            from,
-                            encoded,
-                        );
-
-                        let deadline =
-                            peer_timeout_deadline_with(&self.peer_timings, &self.config, from, now);
-                        self.timer_table
-                            .set(TimerKey::report(session_id, report_serial_u64), deadline);
-                    } else {
-                        // Contiguous tiling across [0, eff_upper_bound): tile_lo = prev_tile_hi
-                        // ensures no inter-chunk gap is dropped between segmented reports.
-                        let chunks: Vec<_> = all_runs.chunks(max_claims).collect();
-                        let num_chunks = chunks.len();
-                        let mut rs_serials = Vec::with_capacity(num_chunks);
-                        let mut to_emit = Vec::with_capacity(num_chunks);
-                        let mut tile_lo = 0u64;
-
-                        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
-                            if session.unacked_report_count() >= self.config.max_reports_per_session
-                            {
-                                // RFC 5326 §6.11: Limit exceeded during report segmentation
-                                self.initiate_cancel_receiver(
-                                    session_id,
-                                    from,
-                                    CancelReason::Rlexc,
-                                    now,
-                                );
-                                return;
-                            }
-
-                            let Some(last_run) = chunk.last() else {
-                                continue;
-                            };
-
-                            let rs_serial = next_nonzero_serial(&mut session.last_report_serial);
-                            let rs_serial_u64 = rs_serial.get();
-                            rs_serials.push(rs_serial_u64);
-
-                            let lower_bound = tile_lo;
-                            let chunk_upper = if chunk_idx + 1 == num_chunks {
-                                eff_upper_bound
-                            } else {
-                                last_run.end
-                            };
-                            tile_lo = chunk_upper;
-
-                            let claims: Vec<_> = chunk
-                                .iter()
-                                .map(|r| ReceptionClaim {
-                                    offset: r.start.saturating_sub(lower_bound),
-                                    length: r.end.saturating_sub(r.start),
-                                })
-                                .collect();
-
-                            let report_seg = ReportSegment {
-                                report_serial: rs_serial,
-                                checkpoint_serial: cp_serial,
-                                upper_bound: chunk_upper,
-                                lower_bound,
-                                claims,
-                            };
-
-                            let wire_seg = Segment {
-                                session: session_id,
-                                header_ext: Vec::new(),
-                                trailer_ext: Vec::new(),
-                                body: SegmentBody::Report(report_seg.clone()),
-                            };
-                            to_emit.push((rs_serial_u64, wire_seg.encode_to_vec()));
-
-                            let record = ReportRecord {
-                                report: report_seg,
-                                retries: 0,
-                                acked: false,
-                                transmitted_at: now,
-                            };
-                            session.reports.insert(rs_serial_u64, record);
-                        }
-                        session.cp_serials_answered.insert(cp_serial, rs_serials);
-
-                        let max_total = self.config.max_outbound_segments.max(1);
-                        let deadline =
-                            peer_timeout_deadline_with(&self.peer_timings, &self.config, from, now);
-                        for (rs_serial_u64, encoded) in to_emit {
-                            let _ = push_outbound_ctrl_with(
-                                &mut self.outbound_ctrl,
-                                &self.outbound_data,
-                                max_total,
-                                from,
-                                encoded,
-                            );
-                            self.timer_table
-                                .set(TimerKey::report(session_id, rs_serial_u64), deadline);
-                        }
-                    }
-                }
-            }
-        } else {
-            self.notices.push_back(Notice::GreenSegmentArrived {
-                session: session_id,
-                source: from,
-                offset: ds.offset,
-                data: ds.data.to_vec(),
-                eob: ds.kind.is_eob(),
-            });
-            if ds.kind.is_eob() && session.red_part_len.is_none() && session.max_red_end == 0 {
-                self.remove_recv_session(&session_id);
-                self.timer_table.cancel_session(session_id);
-                return;
-            }
-        }
-
-        if session.is_red_complete() && !session.red_delivered {
-            let before = session.buffered_red_bytes();
-            let red_len = session.red_part_len.unwrap_or(0) as usize;
-            session.red_buf.truncate(red_len);
-            let data = core::mem::take(&mut session.red_buf);
-            let after = session.buffered_red_bytes();
-            self.total_red_bytes = self
-                .total_red_bytes
-                .saturating_sub(before)
-                .saturating_add(after);
-            self.notices.push_back(Notice::RedPartReceived {
-                session: session_id,
-                source: from,
-                client_service: session.client_service,
-                data,
-                eob: session.red_ends_block,
-            });
-            session.red_delivered = true;
-        }
-    }
-
-    fn record_cancelled(&mut self, session_id: SessionId) {
-        let _ = self.cancelled_sessions.insert_evicting(session_id);
-    }
-
-    fn initiate_cancel_receiver(
-        &mut self,
-        session_id: SessionId,
-        peer: EngineId,
-        reason: CancelReason,
-        now: u64,
-    ) {
-        if let Some(session) = self.recv_sessions.get_mut(&session_id) {
-            if session.cancel_reason.is_some() {
-                return;
-            }
-            let freed = session.clear_red_buffers();
-            self.total_red_bytes = self.total_red_bytes.saturating_sub(freed);
-            session.cancel_reason = Some(reason);
-            session.cancel_retries = 0;
-            self.record_cancelled(session_id);
-            self.timer_table.cancel_session(session_id);
-
-            let cr = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body: SegmentBody::CancelReceiver { reason },
-            };
-            let _ = self.push_outbound_ctrl(peer, cr.encode_to_vec());
-
-            let deadline = peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now);
-            self.timer_table
-                .set(TimerKey::cancel(session_id, false), deadline);
-
-            self.notices
-                .push_back(Notice::TransmissionSessionCancelled {
-                    session: session_id,
-                    reason,
-                });
-        }
-    }
-
-    fn initiate_cancel_sender(&mut self, session_id: SessionId, reason: CancelReason, now: u64) {
-        if let Some(session) = self.send_sessions.get_mut(&session_id) {
-            if session.cancel_reason.is_some() {
-                return;
-            }
-            let peer = session.peer;
-            session.cancel_reason = Some(reason);
-            session.cancel_retries = 0;
-            self.record_cancelled(session_id);
-            self.timer_table.cancel_session(session_id);
-
-            let cs = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body: SegmentBody::CancelSender { reason },
-            };
-            let _ = self.push_outbound_ctrl(peer, cs.encode_to_vec());
-
-            let deadline = peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now);
-            self.timer_table
-                .set(TimerKey::cancel(session_id, true), deadline);
-
-            self.notices
-                .push_back(Notice::TransmissionSessionCancelled {
-                    session: session_id,
-                    reason,
-                });
-        }
-    }
-
-    fn handle_incoming_report(
-        &mut self,
-        from: EngineId,
-        session_id: SessionId,
-        rs: ReportSegment,
-        now: u64,
-    ) {
-        // Unconditional RA emission on priority control queue (RFC 5326 §6.13, DECISIONS D-6)
-        let ra_seg = Segment {
-            session: session_id,
-            header_ext: Vec::new(),
-            trailer_ext: Vec::new(),
-            body: SegmentBody::ReportAck {
-                report_serial: rs.report_serial.get(),
-            },
-        };
-        let _ = self.push_outbound_ctrl(from, ra_seg.encode_to_vec());
-
-        let Some(session) = self.send_sessions.get_mut(&session_id) else {
-            return;
-        };
-
-        if session.cancel_reason.is_some() {
-            return; // Cancel isolation
-        }
-
-        if rs.lower_bound >= session.red_len {
-            return; // Out-of-scope report: ignore before refreshing activity or recording serial
-        }
-
-        // Disarm matching CP timer
-        self.timer_table
-            .cancel(&TimerKey::checkpoint(session_id, rs.checkpoint_serial));
-
-        let report_serial = rs.report_serial.get();
-        match session.report_serials_seen.try_insert(report_serial) {
-            Ok(false) => return, // Deduplicate
-            Err(_) => {
-                self.initiate_cancel_sender(session_id, CancelReason::RxmtCycExc, now);
-                return;
-            }
-            Ok(true) => {}
-        }
-
-        session.last_activity = now;
-        let inact = self.config.session_inactivity_timeout_micros;
-        if inact > 0 {
-            self.timer_table.set(
-                TimerKey::inactivity(session_id, true),
-                now.saturating_add(inact),
-            );
-        }
-
-        if let Some(cp_rec) = session.checkpoints.remove(&rs.checkpoint_serial) {
-            // Karn's algorithm: only sample RTT on checkpoints never retransmitted
-            if cp_rec.retries == 0 && now >= cp_rec.transmitted_at {
-                let sample_rtt = now.saturating_sub(cp_rec.transmitted_at);
-                update_peer_rtt_sample_with(&mut self.peer_timings, &self.config, from, sample_rtt);
-            }
-        }
-
-        let red_len = session.red_len;
-        let block_len = session.block.len() as u64;
-
-        // Record claimed ranges safely clamped to red_len
-        for claim in &rs.claims {
-            let start = rs.lower_bound.saturating_add(claim.offset);
-            let end = start.saturating_add(claim.length);
-            let clamped_start = start.min(red_len);
-            let clamped_end = end.min(red_len);
-            if clamped_start < clamped_end {
-                session.claims_received.insert(clamped_start..clamped_end);
-            }
-        }
-
-        // Clamp the report scope to [0, red_len] to prevent out-of-bounds indexing
-        let scope_lower = rs.lower_bound.min(red_len);
-        let scope_upper = rs.upper_bound.min(red_len);
-
-        // Retransmit gaps within scope
-        let gaps: Vec<_> = if scope_lower < scope_upper {
-            session
-                .claims_received
-                .gaps(scope_lower..scope_upper)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // RFC 5326 §6.22: Retransmission-Cycles Limit (mitigate infinite retransmission loops)
-        let needs_rxmt = !gaps.is_empty()
-            || (!session.claims_received.covers(&(0..session.red_len))
-                && session.checkpoints.is_empty());
-        if needs_rxmt {
-            session.rxmt_cycles = session.rxmt_cycles.saturating_add(1);
-            if session.rxmt_cycles > self.config.max_rxmt_cycles {
-                self.initiate_cancel_sender(session_id, CancelReason::RxmtCycExc, now);
-                return;
-            }
-        }
-
-        let mtu = self.config.max_segment_payload_len.max(1);
-        let mut gap_outputs: Vec<(bool, Vec<u8>)> = Vec::new();
-        let mut recovery_cp_output: Option<Vec<u8>> = None;
-        let session_peer = session.peer;
-
-        for (gap_idx, gap) in gaps.iter().enumerate() {
-            let is_last_gap = gap_idx + 1 == gaps.len();
-            let mut offset = gap.start;
-
-            while offset < gap.end {
-                let chunk_len = (gap.end - offset).min(mtu as u64) as usize;
-                let end = offset + chunk_len as u64;
-                let is_final_chunk = is_last_gap && end == gap.end;
-
-                let is_eorp = end == session.red_len;
-                let is_eob = end == block_len;
-
-                let (kind, cp_rec) = if is_final_chunk {
-                    let serial = next_nonzero_serial(&mut session.last_cp_serial);
-
-                    let cp = Checkpoint {
-                        serial,
-                        report_serial: rs.report_serial.get(),
-                    };
-                    let kind = match (is_eorp, is_eob) {
-                        (true, true) => DataSegKind::RedCpEorpEob(cp),
-                        (true, false) => DataSegKind::RedCpEorp(cp),
-                        (false, _) => DataSegKind::RedCp(cp),
-                    };
-
-                    let record = CheckpointRecord {
-                        serial,
-                        report_serial: rs.report_serial.get(),
-                        offset,
-                        length: chunk_len as u64,
-                        is_eorp,
-                        is_eob,
-                        retries: 0,
-                        transmitted_at: now,
-                    };
-                    (kind, Some(record))
-                } else {
-                    (DataSegKind::Red, None)
-                };
-
-                let start_idx = offset as usize;
-                let end_idx = end as usize;
-                if end_idx <= session.block.len() {
-                    let seg = Segment {
-                        session: session_id,
-                        header_ext: Vec::new(),
-                        trailer_ext: Vec::new(),
-                        body: SegmentBody::Data(DataSegment {
-                            client_service: session.client_service,
-                            offset,
-                            kind,
-                            data: &session.block[start_idx..end_idx],
-                        }),
-                    };
-
-                    gap_outputs.push((cp_rec.is_some(), seg.encode_to_vec()));
-
-                    if let Some(record) = cp_rec {
-                        session.checkpoints.insert(record.serial.get(), record);
-                        let deadline = peer_timeout_deadline_with(
-                            &self.peer_timings,
-                            &self.config,
-                            session_peer,
-                            now,
-                        );
-                        self.timer_table.set(
-                            TimerKey::checkpoint(session_id, session.last_cp_serial),
-                            deadline,
-                        );
-                    }
-                }
-
-                offset = end;
-            }
-        }
-
-        // If no gaps were found in this scope, but the red part is not fully claimed yet,
-        // and there are no active checkpoints pending, re-issue a checkpoint to unstick the sender.
-        if gaps.is_empty()
-            && !session.claims_received.covers(&(0..session.red_len))
-            && session.checkpoints.is_empty()
-        {
-            let serial = next_nonzero_serial(&mut session.last_cp_serial);
-            let cp_offset = session.red_len.saturating_sub(1);
-            let cp_len = if session.red_len > 0 { 1 } else { 0 };
-            let is_eob = session.red_len == block_len;
-            let cp = Checkpoint {
-                serial,
-                report_serial: rs.report_serial.get(),
-            };
-            let kind = if is_eob {
-                DataSegKind::RedCpEorpEob(cp)
-            } else {
-                DataSegKind::RedCpEorp(cp)
-            };
-            let record = CheckpointRecord {
-                serial,
-                report_serial: rs.report_serial.get(),
-                offset: cp_offset,
-                length: cp_len,
-                is_eorp: true,
-                is_eob,
-                retries: 0,
-                transmitted_at: now,
-            };
-            let start_idx = cp_offset as usize;
-            let end_idx = (cp_offset + cp_len) as usize;
-            if end_idx <= session.block.len() {
-                let seg = Segment {
-                    session: session_id,
-                    header_ext: Vec::new(),
-                    trailer_ext: Vec::new(),
-                    body: SegmentBody::Data(DataSegment {
-                        client_service: session.client_service,
-                        offset: cp_offset,
-                        kind,
-                        data: &session.block[start_idx..end_idx],
-                    }),
-                };
-                recovery_cp_output = Some(seg.encode_to_vec());
-                session.checkpoints.insert(record.serial.get(), record);
-                let deadline =
-                    peer_timeout_deadline_with(&self.peer_timings, &self.config, session_peer, now);
-                self.timer_table.set(
-                    TimerKey::checkpoint(session_id, session.last_cp_serial),
-                    deadline,
-                );
-            }
-        }
-
-        let completed = session.is_complete();
-
-        let mut all_gap_data_queued = true;
-        for (is_cp, encoded) in gap_outputs {
-            let queued = if is_cp {
-                match self.push_outbound_data_or_return(from, encoded) {
-                    Ok(()) => true,
-                    Err(seg) => {
-                        // Only promote the gap checkpoint to outbound_ctrl if all preceding
-                        // gap data chunks were enqueued; otherwise let the already-armed CP
-                        // timer recover cleanly after RTT once outbound_data drains instead of
-                        // sending an orphaned CP that livelocks into RXMTCYCEXC.
-                        if all_gap_data_queued {
-                            self.push_outbound_ctrl(from, seg)
-                        } else {
-                            false
-                        }
-                    }
-                }
-            } else {
-                let ok = self.push_outbound_data(from, encoded);
-                if !ok {
-                    all_gap_data_queued = false;
-                }
-                ok
-            };
-            if queued {
-                self.rtx_count = self.rtx_count.saturating_add(1);
-            }
-        }
-        if let Some(encoded) = recovery_cp_output
-            && self.push_outbound_ctrl(from, encoded)
-        {
-            self.rtx_count = self.rtx_count.saturating_add(1);
-        }
-
-        if completed {
-            self.notices
-                .push_back(Notice::TransmissionSessionCompleted {
-                    session: session_id,
-                });
-            self.send_sessions.remove(&session_id);
-            self.timer_table.cancel_session(session_id);
-        }
-    }
-
-    fn handle_incoming_report_ack(&mut self, session_id: SessionId, report_serial: u64, now: u64) {
-        self.timer_table
-            .cancel(&TimerKey::report(session_id, report_serial));
-
-        if let Some(session) = self.recv_sessions.get_mut(&session_id) {
-            if session.cancel_reason.is_some() {
-                return; // Cancel isolation
-            }
-
-            session.last_activity = now;
-            let inact = self.config.session_inactivity_timeout_micros;
-            if inact > 0 {
-                self.timer_table.set(
-                    TimerKey::inactivity(session_id, false),
-                    now.saturating_add(inact),
-                );
-            }
-
-            if let Some(rec) = session.reports.remove(&report_serial) {
-                if !rec.acked && rec.retries == 0 && now >= rec.transmitted_at {
-                    let sample_rtt = now.saturating_sub(rec.transmitted_at);
-                    let peer = session.peer;
-                    update_peer_rtt_sample_with(
-                        &mut self.peer_timings,
-                        &self.config,
-                        peer,
-                        sample_rtt,
-                    );
-                }
-                for claim in &rec.report.claims {
-                    let start = rec.report.lower_bound.saturating_add(claim.offset);
-                    let end = start.saturating_add(claim.length);
-                    session.reported_coverage.insert(start..end);
-                }
-                let max_cp_history = self
-                    .config
-                    .max_reports_per_session
-                    .saturating_mul(4)
-                    .max(256);
-                if session.cp_serials_answered.len() > max_cp_history {
-                    let active_reports = &session.reports;
-                    session.cp_serials_answered.retain(|_, serials| {
-                        serials.iter().any(|s| active_reports.contains_key(s))
-                    });
-                }
-            }
-
-            if session.is_red_complete() && session.red_delivered {
-                let red_len = session.red_part_len.unwrap_or(0);
-                if session.reported_coverage.covers(&(0..red_len)) {
-                    let mut next_rs = session.last_report_serial;
-                    let next_report_serial = next_nonzero_serial(&mut next_rs).get();
-                    self.remove_recv_session(&session_id);
-                    self.timer_table.cancel_session(session_id);
-                    let _ = self.closed_recv_sessions.insert_evicting(
-                        session_id,
-                        ClosedRecvRecord {
-                            red_part_len: red_len,
-                            next_report_serial,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    fn handle_incoming_cancel(
-        &mut self,
-        from: EngineId,
-        session_id: SessionId,
-        reason: CancelReason,
-        from_sender: bool,
-    ) {
-        let ack_body = if from_sender {
-            SegmentBody::CancelAckSender
-        } else {
-            SegmentBody::CancelAckReceiver
-        };
-
-        let ack_seg = Segment {
-            session: session_id,
-            header_ext: Vec::new(),
-            trailer_ext: Vec::new(),
-            body: ack_body,
-        };
-        let _ = self.push_outbound_ctrl(from, ack_seg.encode_to_vec());
-
-        let mut notify = false;
-        if let Some(s) = self.send_sessions.remove(&session_id)
-            && s.cancel_reason.is_none()
-        {
-            notify = true;
-        }
-        if let Some(r) = self.remove_recv_session(&session_id)
-            && r.cancel_reason.is_none()
-        {
-            notify = true;
-        }
-        self.timer_table.cancel_session(session_id);
-        self.record_cancelled(session_id);
-
-        if notify {
-            self.notices
-                .push_back(Notice::TransmissionSessionCancelled {
-                    session: session_id,
-                    reason,
-                });
-        }
-    }
-
-    fn handle_incoming_cancel_ack(&mut self, session_id: SessionId, is_sender: bool) {
-        self.timer_table
-            .cancel(&TimerKey::cancel(session_id, is_sender));
-        if is_sender {
-            self.send_sessions.remove(&session_id);
-        } else {
-            self.remove_recv_session(&session_id);
-        }
-        self.timer_table.cancel_session(session_id);
-        self.record_cancelled(session_id);
-    }
-
-    /// Handles timer expirations and session inactivity timeouts at timestamp `now`.
-    pub fn handle_timer_tick(&mut self, now: u64) {
-        let mut expired = Vec::new();
-        while let Some(expired_key) = self.timer_table.poll_expired(now) {
-            expired.push(expired_key);
-        }
-
-        for expired_key in expired {
-            match expired_key.kind {
-                TimerKind::Checkpoint(serial) => {
-                    self.handle_cp_timeout(expired_key.session, serial, now);
-                }
-                TimerKind::Report(serial) => {
-                    self.handle_rs_timeout(expired_key.session, serial, now);
-                }
-                TimerKind::Cancel { is_sender } => {
-                    self.handle_cancel_timeout(expired_key.session, is_sender, now);
-                }
-                TimerKind::Inactivity { is_sender } => {
-                    self.handle_inactivity_timeout(expired_key.session, is_sender, now);
-                }
-            }
-        }
-    }
-
-    fn handle_inactivity_timeout(&mut self, session_id: SessionId, is_sender: bool, now: u64) {
-        let timeout = self.config.session_inactivity_timeout_micros;
-        if timeout == 0 {
-            return;
-        }
-        if is_sender {
-            let action = self.send_sessions.get(&session_id).map(|session| {
-                if session.cancel_reason.is_some() {
-                    None
-                } else if now.saturating_sub(session.last_activity) >= timeout {
-                    Some(true)
-                } else {
-                    Some(false)
-                }
-            });
-            match action {
-                Some(Some(true)) => {
-                    self.initiate_cancel_sender(session_id, CancelReason::Rlexc, now);
-                }
-                Some(Some(false)) => {
-                    if let Some(session) = self.send_sessions.get(&session_id) {
-                        let next_dl = session.last_activity.saturating_add(timeout);
-                        self.timer_table
-                            .set(TimerKey::inactivity(session_id, true), next_dl);
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            let action = self.recv_sessions.get(&session_id).map(|session| {
-                if session.cancel_reason.is_some() {
-                    None
-                } else if now.saturating_sub(session.last_activity) >= timeout {
-                    let is_pure_green = session.red_part_len.is_none()
-                        && session.max_red_end == 0
-                        && session.reports.is_empty()
-                        && session.cp_serials_answered.is_empty();
-                    Some((true, session.peer, is_pure_green))
-                } else {
-                    Some((false, session.peer, false))
-                }
-            });
-            match action {
-                Some(Some((true, _peer, true))) => {
-                    // Pure-green incomplete reassembly expires cleanly without sending CR.
-                    self.remove_recv_session(&session_id);
-                    self.timer_table.cancel_session(session_id);
-                    self.record_cancelled(session_id);
-                }
-                Some(Some((true, peer, false))) => {
-                    self.initiate_cancel_receiver(session_id, peer, CancelReason::Rlexc, now);
-                }
-                Some(Some((false, _, _))) => {
-                    if let Some(session) = self.recv_sessions.get(&session_id) {
-                        let next_dl = session.last_activity.saturating_add(timeout);
-                        self.timer_table
-                            .set(TimerKey::inactivity(session_id, false), next_dl);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Returns the timestamp of the earliest pending timer deadline or inactivity timeout, if any.
-    #[must_use]
-    pub fn next_timer_deadline(&self) -> Option<u64> {
-        self.timer_table.next_deadline()
-    }
-
-    fn handle_cp_timeout(&mut self, session_id: SessionId, serial: u64, now: u64) {
-        let Some(session) = self.send_sessions.get_mut(&session_id) else {
-            return;
-        };
-
-        let Some(cp) = session.checkpoints.get_mut(&serial) else {
-            return;
-        };
-
-        if cp.retries < self.config.checkpoint_rtx_limit {
-            cp.retries += 1;
-            let peer = session.peer;
-
-            let checkpoint = Checkpoint {
-                serial: cp.serial,
-                report_serial: cp.report_serial,
-            };
-            let kind = match (cp.is_eorp, cp.is_eob) {
-                (true, true) => DataSegKind::RedCpEorpEob(checkpoint),
-                (true, false) => DataSegKind::RedCpEorp(checkpoint),
-                (false, _) => DataSegKind::RedCp(checkpoint),
-            };
-
-            let seg = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body: SegmentBody::Data(DataSegment {
-                    client_service: session.client_service,
-                    offset: cp.offset,
-                    kind,
-                    data: &session.block[cp.offset as usize..(cp.offset + cp.length) as usize],
-                }),
-            };
-            let encoded = seg.encode_to_vec();
-
-            let deadline = peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now);
-            self.timer_table
-                .set(TimerKey::checkpoint(session_id, serial), deadline);
-            if self.push_outbound_ctrl(peer, encoded) {
-                self.rtx_count = self.rtx_count.saturating_add(1);
-            }
-        } else {
-            // Retransmission limit exceeded: initiate cancellation
-            self.initiate_cancel_sender(session_id, CancelReason::Rlexc, now);
-        }
-    }
-
-    fn handle_rs_timeout(&mut self, session_id: SessionId, serial: u64, now: u64) {
-        let Some(session) = self.recv_sessions.get_mut(&session_id) else {
-            return;
-        };
-
-        let Some(rec) = session.reports.get_mut(&serial) else {
-            return;
-        };
-
-        if rec.acked {
-            return;
-        }
-
-        if rec.retries < self.config.report_rtx_limit {
-            rec.retries += 1;
-            let peer = session.peer;
-
-            let seg = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body: SegmentBody::Report(rec.report.clone()),
-            };
-            let encoded = seg.encode_to_vec();
-
-            let deadline = peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now);
-            self.timer_table
-                .set(TimerKey::report(session_id, serial), deadline);
-            if self.push_outbound_ctrl(peer, encoded) {
-                self.rtx_count = self.rtx_count.saturating_add(1);
-            }
-        } else {
-            // Retransmission limit exceeded: initiate cancellation
-            let peer = session.peer;
-            self.initiate_cancel_receiver(session_id, peer, CancelReason::Rlexc, now);
-        }
-    }
-
-    fn handle_cancel_timeout(&mut self, session_id: SessionId, is_sender: bool, now: u64) {
-        let cancel_action = if is_sender {
-            let Some(session) = self.send_sessions.get_mut(&session_id) else {
-                return;
-            };
-            if session.cancel_retries < self.config.cancel_rtx_limit {
-                session.cancel_retries += 1;
-                Some((
-                    session.peer,
-                    SegmentBody::CancelSender {
-                        reason: session.cancel_reason.unwrap_or(CancelReason::Rlexc),
-                    },
-                ))
-            } else {
-                None
-            }
-        } else {
-            let Some(session) = self.recv_sessions.get_mut(&session_id) else {
-                return;
-            };
-            if session.cancel_retries < self.config.cancel_rtx_limit {
-                session.cancel_retries += 1;
-                Some((
-                    session.peer,
-                    SegmentBody::CancelReceiver {
-                        reason: session.cancel_reason.unwrap_or(CancelReason::Rlexc),
-                    },
-                ))
-            } else {
-                None
-            }
-        };
-
-        if let Some((peer, body)) = cancel_action {
-            let seg = Segment {
-                session: session_id,
-                header_ext: Vec::new(),
-                trailer_ext: Vec::new(),
-                body,
-            };
-            let deadline = peer_timeout_deadline_with(&self.peer_timings, &self.config, peer, now);
-            self.timer_table
-                .set(TimerKey::cancel(session_id, is_sender), deadline);
-            if self.push_outbound_ctrl(peer, seg.encode_to_vec()) {
-                self.rtx_count = self.rtx_count.saturating_add(1);
-            }
-        } else {
-            if is_sender {
-                self.send_sessions.remove(&session_id);
-            } else {
-                self.remove_recv_session(&session_id);
-            }
-            self.timer_table.cancel_session(session_id);
-            self.record_cancelled(session_id);
-        }
     }
 
     /// Peeks at the next outbound segment to transmit without removing it from the queue.

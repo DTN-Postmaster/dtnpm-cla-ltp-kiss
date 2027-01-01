@@ -31,7 +31,7 @@ pub enum ParseError {
     #[error("report lower bound >= upper bound")]
     BoundsInvariant,
 
-    /// Report claim count was zero or exceeded safety limits.
+    /// Report claim count exceeded safety limits.
     #[error("report claim count invalid")]
     ClaimCountInvalid,
 

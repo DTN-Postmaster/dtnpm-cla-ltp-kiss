@@ -49,11 +49,20 @@ impl<T> BoundedVecDeque<T> {
 
     /// Appends `item` to the back if capacity permits; otherwise drops `item` and returns `false`.
     pub fn push_back_or_drop(&mut self, item: T) -> bool {
+        self.try_push_back(item).is_ok()
+    }
+
+    /// Appends `item` to the back if capacity permits; otherwise returns `Err(item)` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(item)` if the deque is already at capacity.
+    pub fn try_push_back(&mut self, item: T) -> Result<(), T> {
         if self.inner.len() >= self.capacity {
-            return false;
+            return Err(item);
         }
         self.inner.push_back(item);
-        true
+        Ok(())
     }
 
     /// Appends `item` to the back, evicting and returning the oldest front element if full.
@@ -201,6 +210,8 @@ impl<T: Ord + Clone> BoundedSet<T> {
     }
 
     /// Removes `value` from the set, returning `true` if it was present.
+    ///
+    /// Runs in `O(capacity)` time to maintain exact FIFO eviction order.
     pub fn remove<Q>(&mut self, value: &Q) -> bool
     where
         T: Borrow<Q>,
@@ -318,6 +329,8 @@ impl<K: Ord + Clone, V> BoundedMap<K, V> {
     }
 
     /// Removes `key` from the map, returning its value if present.
+    ///
+    /// Runs in `O(capacity)` time to maintain exact FIFO eviction order.
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -355,7 +368,10 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert!(!q.is_empty());
         assert!(!q.push_back_or_drop(99));
+        assert_eq!(q.try_push_back(77), Err(77));
         assert_eq!(q.pop_front(), Some(42));
+        assert_eq!(q.try_push_back(77), Ok(()));
+        assert_eq!(q.pop_front(), Some(77));
         assert_eq!(q.pop_front(), None);
         assert!(q.is_empty());
     }
