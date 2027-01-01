@@ -59,6 +59,7 @@ pub fn cla_address_to_engine_id(cla_addr: &ClaAddress) -> Option<EngineId> {
 pub struct LtpCla {
     config: Config,
     allow_unauthenticated_udp: bool,
+    allow_unidentified_rf: bool,
     inner: Arc<RwLock<Option<ClaInner>>>,
     peer_mappings: Arc<RwLock<HashMap<ClaAddress, EngineId>>>,
     peer_timings: Arc<RwLock<HashMap<EngineId, (Duration, Duration)>>>,
@@ -78,6 +79,7 @@ impl LtpCla {
         Self {
             config,
             allow_unauthenticated_udp: false,
+            allow_unidentified_rf: false,
             inner: Arc::new(RwLock::new(None)),
             peer_mappings: Arc::new(RwLock::new(HashMap::new())),
             peer_timings: Arc::new(RwLock::new(peer_timings)),
@@ -97,6 +99,15 @@ impl LtpCla {
     #[must_use]
     pub fn with_allow_unauthenticated_udp(mut self, allow: bool) -> Self {
         self.allow_unauthenticated_udp = allow;
+        self
+    }
+
+    /// Enables or disables accepting inbound KISS-TCP/RF LTP segments from unconfigured `EngineId`s.
+    ///
+    /// Disabled by default (`false`) to reject unidentified stations on shared RF channels.
+    #[must_use]
+    pub fn with_allow_unidentified_rf(mut self, allow: bool) -> Self {
+        self.allow_unidentified_rf = allow;
         self
     }
 
@@ -144,7 +155,7 @@ impl LtpCla {
         ClaInit {
             address_type: None,
             lane_count: NonZeroU32::new(2),
-            max_bundle_size: None,
+            max_bundle_size: NonZeroU64::new(self.config.max_block_size),
         }
     }
 
@@ -374,6 +385,7 @@ impl Cla for LtpCla {
         let driver_handle = Driver::spawn(
             self.config.clone(),
             self.allow_unauthenticated_udp,
+            self.allow_unidentified_rf,
             sink.clone(),
             cmd_rx,
             abort_notify.clone(),
@@ -501,12 +513,13 @@ impl Cla for LtpCla {
             (inner.cmd_tx.clone(), inner.max_bundle_size)
         };
 
-        if let Some(cap) = max_bundle_size
-            && total_len > cap.get()
-        {
+        let effective_cap = max_bundle_size.map_or(self.config.max_block_size, |c| {
+            c.get().min(self.config.max_block_size)
+        });
+        if total_len > effective_cap {
             return Err(hardy_bpa::cla::Error::PayloadTooLarge {
                 size: total_len,
-                max: cap.get(),
+                max: effective_cap,
             });
         }
 

@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use dtnpm_cla_ltp_kiss::{Config, LtpCla};
-use dtnpm_core::{BpaClient, GrpcBpaClient, resolve_grpc_port};
+use dtnpm_core::secure_fs::{DEFAULT_MAX_TOKEN_FILE_BYTES, resolve_cli_token};
+use dtnpm_core::{BpaClient, ExposeSecret, GrpcBpaClient, SecretString, resolve_grpc_port};
 use hardy_bpa::bpa::BpaRegistration;
 use tracing::{info, warn};
 
@@ -28,7 +29,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN_FILE", value_name = "PATH")]
@@ -41,6 +42,10 @@ struct Args {
     /// Allow unauthenticated dynamic UDP peers and cross-IP peer migrations (unsafe on untrusted networks)
     #[arg(long, env = "DTN_LTP_ALLOW_UNAUTHENTICATED_UDP")]
     allow_unauthenticated_udp: bool,
+
+    /// Allow inbound KISS-TCP/RF LTP segments from unconfigured Engine IDs (unsafe on open RF channels)
+    #[arg(long, env = "DTN_LTP_ALLOW_UNIDENTIFIED_RF")]
+    allow_unidentified_rf: bool,
 
     /// Directory for persisting per-engine LTP session counter state across restarts
     #[arg(long, env = "DTN_LTP_STATE_DIR", value_name = "PATH")]
@@ -84,19 +89,10 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
 }
 
 fn resolve_auth_token(
-    token: Option<String>,
-    token_file: Option<&PathBuf>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(path) = token_file {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read token file {}", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    Ok(token)
+    token: Option<SecretString>,
+    token_file: Option<&Path>,
+) -> anyhow::Result<Option<SecretString>> {
+    resolve_cli_token(token, token_file, DEFAULT_MAX_TOKEN_FILE_BYTES)
 }
 
 fn load_config(path: Option<&PathBuf>) -> anyhow::Result<Config> {
@@ -130,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    let auth_token = resolve_auth_token(args.token, args.token_file.as_ref())?;
+    let auth_token = resolve_auth_token(args.token, args.token_file.as_deref())?;
     let grpc_addr = args
         .bpa_grpc
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", resolve_grpc_port(None)));
@@ -138,11 +134,20 @@ async fn main() -> anyhow::Result<()> {
     info!(name = %args.name, grpc = %grpc_addr, "Starting dtnpm-cla-ltp-kiss");
     let client = Arc::new(GrpcBpaClient::with_auth(
         &grpc_addr,
-        auth_token.as_deref(),
+        auth_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     ));
-    let cla =
-        Arc::new(LtpCla::new(cfg).with_allow_unauthenticated_udp(args.allow_unauthenticated_udp));
+    if args.allow_unidentified_rf {
+        warn!(
+            "--allow-unidentified-rf is enabled; accepting inbound KISS-TCP LTP segments from unconfigured Engine IDs"
+        );
+    }
+
+    let cla = Arc::new(
+        LtpCla::new(cfg)
+            .with_allow_unauthenticated_udp(args.allow_unauthenticated_udp)
+            .with_allow_unidentified_rf(args.allow_unidentified_rf),
+    );
     let init = cla.cla_init();
 
     let cla_dyn: Arc<dyn hardy_bpa::cla::Cla> = cla.clone();
@@ -161,4 +166,59 @@ async fn main() -> anyhow::Result<()> {
     info!("Shutting down dtnpm-cla-ltp-kiss");
     cla.unregister().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_temp_file(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "dtnpm_ltp_main_test_{label}_{}_{id}.tok",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn test_resolve_auth_token_rejects_oversized_token_file() {
+        let oversized = unique_temp_file("oversized");
+        std::fs::write(&oversized, "a".repeat(4097)).expect("write oversized token file");
+        let res = resolve_auth_token(None, Some(oversized.as_path()));
+        let _ = std::fs::remove_file(&oversized);
+        assert!(
+            res.is_err(),
+            "token file exceeding 4096 bytes must be rejected"
+        );
+
+        let exact = unique_temp_file("exact");
+        let payload = "b".repeat(4096);
+        std::fs::write(&exact, &payload).expect("write exact-limit token file");
+        let res_exact = resolve_auth_token(None, Some(exact.as_path()));
+        let _ = std::fs::remove_file(&exact);
+        assert_eq!(
+            res_exact
+                .expect("4096-byte token file must succeed")
+                .map(|s| s.expose_secret().to_owned()),
+            Some(payload)
+        );
+    }
+
+    #[test]
+    fn test_args_debug_redacts_token() {
+        let secret = "super-secret-bearer-token-987654321";
+        let args = Args::try_parse_from(["dtnpm-cla-ltp-kiss", "--token", secret])
+            .expect("parse args with --token");
+        let formatted = format!("{args:?}");
+        assert!(
+            !formatted.contains(secret),
+            "Args Debug output must never leak plaintext token: {formatted}"
+        );
+        assert!(
+            formatted.contains("REDACTED"),
+            "Args Debug output must display redacted placeholder: {formatted}"
+        );
+    }
 }

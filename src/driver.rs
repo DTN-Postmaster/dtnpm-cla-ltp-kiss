@@ -1,6 +1,6 @@
 //! Background runtime driver coordinating the LTP sans-I/O Engine with network I/O.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 
+use dtnpm_core::bounded::BoundedVecDeque;
 use dtnpm_core::pacing::LeakyBucket;
 use hardy_async::TaskPool;
 use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, TransferOutcome};
@@ -81,12 +82,6 @@ pub enum DriverCommand {
     Shutdown,
 }
 
-const MAX_DYNAMIC_UDP_PEERS: usize = 256;
-const MAX_UDP_PEER_MAP_ENTRIES: usize = 1024;
-const MAX_GREEN_REASSEMBLIES: usize = 64;
-const MAX_GREEN_BUNDLE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB max green bundle
-const MAX_TOTAL_GREEN_BYTES: usize = 32 * 1024 * 1024; // 32 MiB global green buffer cap
-
 #[derive(Debug)]
 struct GreenReassembly {
     _source: EngineId,
@@ -122,6 +117,7 @@ impl GreenReassembly {
         data: &[u8],
         now: Instant,
         total_green_bytes: &mut usize,
+        max_total_green_bytes: usize,
     ) -> std::result::Result<(), ()> {
         self.last_update = now;
         if data.is_empty() {
@@ -160,7 +156,7 @@ impl GreenReassembly {
 
         let merged_len = merged_end.checked_sub(merged_start).ok_or(())?;
         let net_added = merged_len.saturating_sub(existing_bytes);
-        if total_green_bytes.saturating_add(net_added) > MAX_TOTAL_GREEN_BYTES {
+        if total_green_bytes.saturating_add(net_added) > max_total_green_bytes {
             return Err(());
         }
 
@@ -240,6 +236,7 @@ impl GreenReassembly {
 pub struct Driver {
     config: Config,
     allow_unauthenticated_udp: bool,
+    allow_unidentified_rf: bool,
     engine: Engine,
     session_store: SessionCounterStore,
     sink: Arc<dyn Sink>,
@@ -250,7 +247,7 @@ pub struct Driver {
     start_time: Instant,
     static_peers: HashMap<EngineId, SocketAddr>,
     allow_ip_migration_peers: HashSet<EngineId>,
-    dynamic_peers: VecDeque<EngineId>,
+    dynamic_peers: BoundedVecDeque<EngineId>,
     engine_to_addr: HashMap<EngineId, SocketAddr>,
     addr_to_engine: HashMap<SocketAddr, EngineId>,
     engine_to_node: HashMap<EngineId, NodeId>,
@@ -419,6 +416,7 @@ impl Driver {
     pub fn spawn(
         config: Config,
         allow_unauthenticated_udp: bool,
+        allow_unidentified_rf: bool,
         sink: Arc<dyn Sink>,
         cmd_rx: mpsc::Receiver<DriverCommand>,
         abort_notify: Arc<tokio::sync::Notify>,
@@ -472,6 +470,11 @@ impl Driver {
                 report_rtx_limit: config.report_rtx_limit,
                 rtt_micros: u64::try_from(config.rtt.as_micros()).unwrap_or(u64::MAX),
                 ack_margin_micros: u64::try_from(config.ack_margin.as_micros()).unwrap_or(u64::MAX),
+                max_block_size: config.max_block_size,
+                max_total_red_bytes: config.max_total_red_bytes,
+                max_recv_sessions: config.max_recv_sessions,
+                max_report_serials_seen: config.max_report_serials_seen,
+                max_outbound_segments: config.max_outbound_segments,
                 initial_session_number: session_store.initial_session_number(),
                 allowed_client_services: Some(vec![1]),
                 ..Default::default()
@@ -479,11 +482,15 @@ impl Driver {
             let mut engine = Engine::new(engine_cfg);
             let mut static_peers = HashMap::new();
             let mut allow_ip_migration_peers = HashSet::new();
+            let default_kiss_addr = match &config.transport {
+                TransportMode::KissTcp { server_addr, .. } => Some(*server_addr),
+                TransportMode::Udp { .. } => None,
+            };
             for peer in &config.peers {
                 if peer.allow_ip_migration {
                     allow_ip_migration_peers.insert(peer.engine_id);
                 }
-                if let Some(addr) = peer.address {
+                if let Some(addr) = peer.address.or(default_kiss_addr) {
                     static_peers.insert(peer.engine_id, addr);
                 }
                 if let (Some(rtt), Some(ack_margin)) = (peer.rtt, peer.ack_margin) {
@@ -494,9 +501,11 @@ impl Driver {
                 }
             }
 
+            let max_dynamic_udp_peers = config.max_dynamic_udp_peers;
             let mut driver = Self {
                 config,
                 allow_unauthenticated_udp,
+                allow_unidentified_rf,
                 engine,
                 session_store,
                 sink,
@@ -507,7 +516,7 @@ impl Driver {
                 start_time,
                 static_peers,
                 allow_ip_migration_peers,
-                dynamic_peers: VecDeque::new(),
+                dynamic_peers: BoundedVecDeque::new(max_dynamic_udp_peers),
                 engine_to_addr: HashMap::new(),
                 addr_to_engine: HashMap::new(),
                 engine_to_node: HashMap::new(),
@@ -561,6 +570,19 @@ impl Driver {
         self.total_green_bytes = self.total_green_bytes.saturating_sub(removed_bytes);
     }
 
+    /// Removes any tracking entries for `engine_id` from the bounded dynamic-peer queue while
+    /// preserving the FIFO order of all other entries.
+    fn remove_dynamic_peer_entry(&mut self, engine_id: EngineId) {
+        let remaining: Vec<EngineId> = self
+            .dynamic_peers
+            .drain(..)
+            .filter(|&id| id != engine_id)
+            .collect();
+        for id in remaining {
+            let _ = self.dynamic_peers.push_back_or_drop(id);
+        }
+    }
+
     /// Removes a dynamic UDP peer from local routing maps and returns its BPA `ClaAddress`
     /// for route withdrawal. Static peers are never evicted.
     fn evict_dynamic_peer(&mut self, evicted_id: EngineId) -> Option<ClaAddress> {
@@ -578,16 +600,17 @@ impl Driver {
     /// Admits or refreshes a dynamic (non-static) UDP peer when unauthenticated UDP is enabled.
     ///
     /// Enforces both the global `engine_to_addr` table cap (sweeping only dynamic peers while
-    /// preserving static peers) and the FIFO dynamic-peer cap (`MAX_DYNAMIC_UDP_PEERS`),
+    /// preserving static peers) and the FIFO dynamic-peer cap (`config.max_dynamic_udp_peers`),
     /// withdrawing evicted peer routes from the BPA sink.
     fn record_dynamic_udp_peer(&mut self, peer_engine: EngineId, peer_addr: SocketAddr) {
         if self.static_peers.contains_key(&peer_engine) {
             return;
         }
+        let max_peer_map_entries = self.config.max_udp_peer_map_entries.max(1);
         let is_new_peer = !self.engine_to_addr.contains_key(&peer_engine);
         let mut evicted_addrs = Vec::new();
         if is_new_peer {
-            if self.engine_to_addr.len() >= MAX_UDP_PEER_MAP_ENTRIES {
+            if self.engine_to_addr.len() >= max_peer_map_entries {
                 while let Some(evicted_id) = self.dynamic_peers.pop_front() {
                     if let Some(cla_addr) = self.evict_dynamic_peer(evicted_id) {
                         evicted_addrs.push(cla_addr);
@@ -605,19 +628,17 @@ impl Driver {
                     }
                 }
             }
-            while self.dynamic_peers.len() >= MAX_DYNAMIC_UDP_PEERS {
-                if let Some(evicted_id) = self.dynamic_peers.pop_front()
-                    && let Some(cla_addr) = self.evict_dynamic_peer(evicted_id)
-                {
-                    evicted_addrs.push(cla_addr);
-                }
+            if let Some(evicted_id) = self.dynamic_peers.push_back_evicting_oldest(peer_engine)
+                && let Some(cla_addr) = self.evict_dynamic_peer(evicted_id)
+            {
+                evicted_addrs.push(cla_addr);
             }
-            self.dynamic_peers.push_back(peer_engine);
         }
-        if self.addr_to_engine.len() >= MAX_UDP_PEER_MAP_ENTRIES
+        if self.addr_to_engine.len() >= max_peer_map_entries
             && !self.addr_to_engine.contains_key(&peer_addr)
         {
-            self.addr_to_engine.clear();
+            self.addr_to_engine
+                .retain(|_, id| self.static_peers.contains_key(id));
         }
         self.addr_to_engine.insert(peer_addr, peer_engine);
         self.engine_to_addr.insert(peer_engine, peer_addr);
@@ -814,7 +835,9 @@ impl Driver {
                         continue;
                     };
 
-                    if let Some(&static_addr) = self.static_peers.get(&peer_engine) {
+                    let is_static_peer = if let Some(&static_addr) =
+                        self.static_peers.get(&peer_engine)
+                    {
                         let allow_migration = self.allow_unauthenticated_udp
                             || self.allow_ip_migration_peers.contains(&peer_engine);
                         if static_addr.ip() != peer_addr.ip() && !allow_migration {
@@ -826,13 +849,7 @@ impl Driver {
                             );
                             continue;
                         }
-                        if self.addr_to_engine.len() >= MAX_UDP_PEER_MAP_ENTRIES
-                            && !self.addr_to_engine.contains_key(&peer_addr)
-                        {
-                            self.addr_to_engine.clear();
-                        }
-                        self.addr_to_engine.insert(peer_addr, peer_engine);
-                        self.engine_to_addr.insert(peer_engine, peer_addr);
+                        true
                     } else if !self.allow_unauthenticated_udp {
                         warn!(
                             "rejecting UDP segment from unauthenticated dynamic Engine {:?} at {} (enable --allow-unauthenticated-udp to permit)",
@@ -840,14 +857,29 @@ impl Driver {
                         );
                         continue;
                     } else {
-                        self.record_dynamic_udp_peer(peer_engine, peer_addr);
-                    }
+                        false
+                    };
 
                     if let Err(err) =
                         self.engine
                             .handle_incoming_segment(peer_engine, &rx_buf[..len], now)
                     {
                         trace!("failed to parse LTP segment from {peer_addr}: {err}");
+                        continue;
+                    }
+
+                    if is_static_peer {
+                        let max_peer_map_entries = self.config.max_udp_peer_map_entries.max(1);
+                        if self.addr_to_engine.len() >= max_peer_map_entries
+                            && !self.addr_to_engine.contains_key(&peer_addr)
+                        {
+                            self.addr_to_engine
+                                .retain(|_, id| self.static_peers.contains_key(id));
+                        }
+                        self.addr_to_engine.insert(peer_addr, peer_engine);
+                        self.engine_to_addr.insert(peer_engine, peer_addr);
+                    } else {
+                        self.record_dynamic_udp_peer(peer_engine, peer_addr);
                     }
                 }
 
@@ -1083,6 +1115,17 @@ impl Driver {
                                                             } else {
                                                                 self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
                                                             };
+                                                            if !self.allow_unidentified_rf
+                                                                && !self
+                                                                    .static_peers
+                                                                    .contains_key(&peer_engine)
+                                                            {
+                                                                warn!(
+                                                                    "rejecting KISS-TCP LTP segment from unconfigured Engine {:?} (enable --allow-unidentified-rf to permit)",
+                                                                    peer_engine
+                                                                );
+                                                                continue;
+                                                            }
                                                             let parsed_ok = self
                                                                 .engine
                                                                 .handle_incoming_segment(
@@ -1373,7 +1416,7 @@ impl Driver {
                 node_id,
             } => {
                 self.static_peers.insert(engine_id, addr);
-                self.dynamic_peers.retain(|&id| id != engine_id);
+                self.remove_dynamic_peer_entry(engine_id);
                 self.engine_to_addr.insert(engine_id, addr);
                 self.addr_to_engine.insert(addr, engine_id);
                 if let Some(node) = node_id {
@@ -1384,7 +1427,7 @@ impl Driver {
             DriverCommand::UnregisterPeer { engine_id } => {
                 self.static_peers.remove(&engine_id);
                 self.allow_ip_migration_peers.remove(&engine_id);
-                self.dynamic_peers.retain(|&id| id != engine_id);
+                self.remove_dynamic_peer_entry(engine_id);
                 if let Some(addr) = self.engine_to_addr.remove(&engine_id) {
                     self.addr_to_engine.remove(&addr);
                 }
@@ -1572,14 +1615,18 @@ impl Driver {
                         continue;
                     };
 
+                    let max_green_bundle_size = self.config.max_green_bundle_size;
+                    let max_green_reassemblies = self.config.max_green_reassemblies;
+                    let max_total_green_bytes = self.config.max_total_green_bytes;
+
                     if offset_usize == 0 && eob {
                         // Single-segment green block (fast-path)
                         self.remove_green_reassembly(&session);
-                        if data.len() > MAX_GREEN_BUNDLE_SIZE {
+                        if data.len() > max_green_bundle_size {
                             warn!(
                                 "Green single-segment bundle size {} exceeds max size {}; dropping",
                                 data.len(),
-                                MAX_GREEN_BUNDLE_SIZE
+                                max_green_bundle_size
                             );
                             continue;
                         }
@@ -1605,21 +1652,21 @@ impl Driver {
                             continue;
                         };
 
-                        if end_offset > MAX_GREEN_BUNDLE_SIZE {
+                        if end_offset > max_green_bundle_size {
                             warn!(
                                 "Green segment session {:?} end offset {} exceeds max size {}; dropping",
-                                session, end_offset, MAX_GREEN_BUNDLE_SIZE
+                                session, end_offset, max_green_bundle_size
                             );
                             self.remove_green_reassembly(&session);
                             continue;
                         }
 
                         if !self.green_reassemblies.contains_key(&session)
-                            && self.green_reassemblies.len() >= MAX_GREEN_REASSEMBLIES
+                            && self.green_reassemblies.len() >= max_green_reassemblies
                         {
                             // Sweep expired reassemblies before rejecting new sessions
                             self.prune_expired_green_reassemblies(Duration::from_secs(60));
-                            if self.green_reassemblies.len() >= MAX_GREEN_REASSEMBLIES {
+                            if self.green_reassemblies.len() >= max_green_reassemblies {
                                 warn!(
                                     "too many concurrent Green reassemblies; dropping new session {:?}",
                                     session
@@ -1642,10 +1689,16 @@ impl Driver {
                             {
                                 Err("inconsistent Green EOB bounds")
                             } else if entry
-                                .insert(offset_usize, &data, now_inst, &mut self.total_green_bytes)
+                                .insert(
+                                    offset_usize,
+                                    &data,
+                                    now_inst,
+                                    &mut self.total_green_bytes,
+                                    max_total_green_bytes,
+                                )
                                 .is_err()
                             {
-                                Err("global Green reassembly buffer cap (32 MiB) exceeded")
+                                Err("global Green reassembly buffer cap exceeded")
                             } else {
                                 if eob {
                                     entry.total_len = Some(end_offset);
@@ -1691,7 +1744,9 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TurnaroundMode;
+    use crate::config::{
+        DEFAULT_MAX_TOTAL_GREEN_BYTES, DEFAULT_MAX_UDP_PEER_MAP_ENTRIES, TurnaroundMode,
+    };
 
     #[test]
     fn test_is_checkpoint_and_report_segment() {
@@ -2037,7 +2092,13 @@ mod tests {
         // Out-of-order EOB arrives first at [20..30), gap at [0..20)
         assert!(
             reassembly
-                .insert(20, b"0123456789", now, &mut total_bytes)
+                .insert(
+                    20,
+                    b"0123456789",
+                    now,
+                    &mut total_bytes,
+                    DEFAULT_MAX_TOTAL_GREEN_BYTES,
+                )
                 .is_ok()
         );
         reassembly.total_len = Some(30);
@@ -2048,7 +2109,13 @@ mod tests {
         // [10..25) overlaps [20..30), coalesced chunk is [10..30) = 20 bytes
         assert!(
             reassembly
-                .insert(10, b"ABCDEFGHIJ01234", now, &mut total_bytes)
+                .insert(
+                    10,
+                    b"ABCDEFGHIJ01234",
+                    now,
+                    &mut total_bytes,
+                    DEFAULT_MAX_TOTAL_GREEN_BYTES,
+                )
                 .is_ok()
         );
         assert_eq!(total_bytes, 20);
@@ -2061,7 +2128,13 @@ mod tests {
         // Re-sending overlapping [10..25) must NOT inflate total_bytes or trigger completion
         assert!(
             reassembly
-                .insert(10, b"ABCDEFGHIJ01234", now, &mut total_bytes)
+                .insert(
+                    10,
+                    b"ABCDEFGHIJ01234",
+                    now,
+                    &mut total_bytes,
+                    DEFAULT_MAX_TOTAL_GREEN_BYTES,
+                )
                 .is_ok()
         );
         assert_eq!(total_bytes, 20);
@@ -2070,7 +2143,13 @@ mod tests {
         // Missing prefix [0..10) arrives -> completes contiguously
         assert!(
             reassembly
-                .insert(0, b"0123456789", now, &mut total_bytes)
+                .insert(
+                    0,
+                    b"0123456789",
+                    now,
+                    &mut total_bytes,
+                    DEFAULT_MAX_TOTAL_GREEN_BYTES,
+                )
                 .is_ok()
         );
         assert_eq!(total_bytes, 30);
@@ -2089,17 +2168,44 @@ mod tests {
         let chunk_16m = vec![0xABu8; 16 * 1024 * 1024];
 
         let mut s1 = GreenReassembly::new(EngineId(2), now);
-        assert!(s1.insert(0, &chunk_16m, now, &mut total_bytes).is_ok());
+        assert!(
+            s1.insert(
+                0,
+                &chunk_16m,
+                now,
+                &mut total_bytes,
+                DEFAULT_MAX_TOTAL_GREEN_BYTES,
+            )
+            .is_ok()
+        );
         assert_eq!(total_bytes, 16 * 1024 * 1024);
 
         let mut s2 = GreenReassembly::new(EngineId(3), now);
-        assert!(s2.insert(0, &chunk_16m, now, &mut total_bytes).is_ok());
-        assert_eq!(total_bytes, MAX_TOTAL_GREEN_BYTES);
+        assert!(
+            s2.insert(
+                0,
+                &chunk_16m,
+                now,
+                &mut total_bytes,
+                DEFAULT_MAX_TOTAL_GREEN_BYTES,
+            )
+            .is_ok()
+        );
+        assert_eq!(total_bytes, DEFAULT_MAX_TOTAL_GREEN_BYTES);
 
         // Adding 1 more byte across any session must fail against 32 MiB cap
         let mut s3 = GreenReassembly::new(EngineId(4), now);
-        assert!(s3.insert(0, b"X", now, &mut total_bytes).is_err());
-        assert_eq!(total_bytes, MAX_TOTAL_GREEN_BYTES);
+        assert!(
+            s3.insert(
+                0,
+                b"X",
+                now,
+                &mut total_bytes,
+                DEFAULT_MAX_TOTAL_GREEN_BYTES,
+            )
+            .is_err()
+        );
+        assert_eq!(total_bytes, DEFAULT_MAX_TOTAL_GREEN_BYTES);
     }
 
     #[tokio::test]
@@ -2141,9 +2247,11 @@ mod tests {
         let (_cmd_tx, cmd_rx) = mpsc::channel(4);
         let (tel_tx, _) = watch::channel(LtpDriverSnapshot::default());
         let cfg = Config::default();
+        let max_dynamic_udp_peers = cfg.max_dynamic_udp_peers;
         let mut driver = Driver {
             config: cfg,
             allow_unauthenticated_udp: false,
+            allow_unidentified_rf: false,
             engine: Engine::new(EngineConfig::default()),
             session_store: SessionCounterStore::in_memory(1, 1000),
             sink: Arc::new(NoopSink),
@@ -2154,7 +2262,7 @@ mod tests {
             start_time: Instant::now(),
             static_peers: HashMap::new(),
             allow_ip_migration_peers: HashSet::new(),
-            dynamic_peers: VecDeque::new(),
+            dynamic_peers: BoundedVecDeque::new(max_dynamic_udp_peers),
             engine_to_addr: HashMap::new(),
             addr_to_engine: HashMap::new(),
             engine_to_node: HashMap::new(),
@@ -2223,15 +2331,18 @@ mod tests {
         }
     }
 
-    fn make_test_driver(
+    fn make_test_driver_with_config(
+        config: Config,
         sink: Arc<dyn Sink>,
         allow_unauthenticated_udp: bool,
     ) -> (Driver, mpsc::Sender<DriverCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(4);
         let (tel_tx, _) = watch::channel(LtpDriverSnapshot::default());
+        let max_dynamic_udp_peers = config.max_dynamic_udp_peers;
         let driver = Driver {
-            config: Config::default(),
+            config,
             allow_unauthenticated_udp,
+            allow_unidentified_rf: false,
             engine: Engine::new(EngineConfig::default()),
             session_store: SessionCounterStore::in_memory(1, 1000),
             sink,
@@ -2242,7 +2353,7 @@ mod tests {
             start_time: Instant::now(),
             static_peers: HashMap::new(),
             allow_ip_migration_peers: HashSet::new(),
-            dynamic_peers: VecDeque::new(),
+            dynamic_peers: BoundedVecDeque::new(max_dynamic_udp_peers),
             engine_to_addr: HashMap::new(),
             addr_to_engine: HashMap::new(),
             engine_to_node: HashMap::new(),
@@ -2252,6 +2363,13 @@ mod tests {
             paused: false,
         };
         (driver, cmd_tx)
+    }
+
+    fn make_test_driver(
+        sink: Arc<dyn Sink>,
+        allow_unauthenticated_udp: bool,
+    ) -> (Driver, mpsc::Sender<DriverCommand>) {
+        make_test_driver_with_config(Config::default(), sink, allow_unauthenticated_udp)
     }
 
     fn test_peer_addr(subnet: u8, index: u16) -> SocketAddr {
@@ -2273,7 +2391,7 @@ mod tests {
         let dynamic_count: u16 = 224;
         assert_eq!(
             usize::from(static_count) + usize::from(dynamic_count),
-            MAX_UDP_PEER_MAP_ENTRIES
+            DEFAULT_MAX_UDP_PEER_MAP_ENTRIES
         );
 
         for i in 1..=static_count {
@@ -2290,7 +2408,10 @@ mod tests {
             driver.record_dynamic_udp_peer(engine_id, addr);
         }
 
-        assert_eq!(driver.engine_to_addr.len(), MAX_UDP_PEER_MAP_ENTRIES);
+        assert_eq!(
+            driver.engine_to_addr.len(),
+            DEFAULT_MAX_UDP_PEER_MAP_ENTRIES
+        );
         assert_eq!(driver.dynamic_peers.len(), usize::from(dynamic_count));
         assert_eq!(driver.static_peers.len(), usize::from(static_count));
 
@@ -2396,6 +2517,84 @@ mod tests {
                 engine_id_to_cla_address(first_dyn),
                 engine_id_to_cla_address(second_dyn),
             ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_driver_respects_configured_dynamic_udp_peer_cap() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink {
+            added: added.clone(),
+            removed: removed.clone(),
+        });
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_dynamic_udp_peers: 3,
+                max_udp_peer_map_entries: 10,
+                ..Config::default()
+            },
+            sink,
+            true,
+        );
+
+        for i in 1..=5u16 {
+            driver.record_dynamic_udp_peer(EngineId(100 + u64::from(i)), test_peer_addr(5, i));
+        }
+        driver.tasks.shutdown().await;
+
+        assert_eq!(
+            driver.dynamic_peers.len(),
+            3,
+            "driver must enforce configured max_dynamic_udp_peers (3)"
+        );
+        assert_eq!(removed.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_addr_to_engine_cap_preserves_static_peer_reverse_entries() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink {
+            added: added.clone(),
+            removed: removed.clone(),
+        });
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_udp_peer_map_entries: 4,
+                max_dynamic_udp_peers: 4,
+                ..Config::default()
+            },
+            sink,
+            true,
+        );
+
+        let static_1 = (EngineId(1), test_peer_addr(1, 1));
+        let static_2 = (EngineId(2), test_peer_addr(1, 2));
+        for &(eid, addr) in &[static_1, static_2] {
+            driver.static_peers.insert(eid, addr);
+            driver.engine_to_addr.insert(eid, addr);
+            driver.addr_to_engine.insert(addr, eid);
+        }
+
+        // Fill addr_to_engine beyond max_udp_peer_map_entries (4): an existing dynamic peer
+        // rebinding across multiple ports grows addr_to_engine past the cap without evicting
+        // via engine_to_addr, triggering the addr_to_engine cap sweep.
+        for i in 1..=6u16 {
+            driver.record_dynamic_udp_peer(EngineId(500), test_peer_addr(6, i));
+        }
+        driver.tasks.shutdown().await;
+
+        // Static reverse entries in addr_to_engine MUST be preserved after cap sweep.
+        assert_eq!(
+            driver.addr_to_engine.get(&static_1.1),
+            Some(&static_1.0),
+            "static peer 1 reverse mapping must survive addr_to_engine cap sweep"
+        );
+        assert_eq!(
+            driver.addr_to_engine.get(&static_2.1),
+            Some(&static_2.0),
+            "static peer 2 reverse mapping must survive addr_to_engine cap sweep"
         );
     }
 }

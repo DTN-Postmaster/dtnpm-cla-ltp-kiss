@@ -10,6 +10,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod bounded;
 pub mod engine;
 pub mod range;
 pub mod sdnv;
