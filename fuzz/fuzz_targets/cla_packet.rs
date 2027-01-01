@@ -97,13 +97,26 @@ fuzz_target!(|data: &[u8]| {
     assert_engine_invariants(&engine);
 
     // Pure GreenEob on a fresh peer/session must never leak a receive session slot.
-    let recv_before_green = engine.active_recv_sessions();
     let green_eob_wire = build_green_eob_wire(data);
-    let _ = engine.handle_incoming_segment(EngineId(3), &green_eob_wire, now);
+    let mut green_engine = Engine::new(fuzz_engine_config());
+    let _ = green_engine.handle_incoming_segment(EngineId(3), &green_eob_wire, now);
     assert_eq!(
-        engine.active_recv_sessions(),
-        recv_before_green,
+        green_engine.active_recv_sessions(),
+        0,
         "pure GreenEob session must not leak a recv_sessions slot"
+    );
+    assert_engine_invariants(&green_engine);
+
+    // Also feed GreenEob into the dirty engine after `data`: it must never increase
+    // active_recv_sessions (though it may legitimately decrease via Miscolored cancel
+    // if `data` opened the exact same SessionId).
+    let recv_before_green = engine.active_recv_sessions();
+    let _ = engine.handle_incoming_segment(EngineId(3), &green_eob_wire, now);
+    assert!(
+        engine.active_recv_sessions() <= recv_before_green,
+        "GreenEob on dirty engine must not leak a recv_sessions slot (before={}, after={})",
+        recv_before_green,
+        engine.active_recv_sessions()
     );
     assert_engine_invariants(&engine);
 
