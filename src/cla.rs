@@ -61,6 +61,7 @@ pub struct LtpCla {
     allow_unauthenticated_udp: bool,
     allow_unidentified_rf: bool,
     inner: Arc<RwLock<Option<ClaInner>>>,
+    last_startup_snapshot: Arc<RwLock<Option<LtpDriverSnapshot>>>,
     peer_mappings: Arc<RwLock<HashMap<ClaAddress, EngineId>>>,
     peer_timings: Arc<RwLock<HashMap<EngineId, (Duration, Duration)>>>,
     initial_paused: Arc<std::sync::atomic::AtomicBool>,
@@ -81,6 +82,7 @@ impl LtpCla {
             allow_unauthenticated_udp: false,
             allow_unidentified_rf: false,
             inner: Arc::new(RwLock::new(None)),
+            last_startup_snapshot: Arc::new(RwLock::new(None)),
             peer_mappings: Arc::new(RwLock::new(HashMap::new())),
             peer_timings: Arc::new(RwLock::new(peer_timings)),
             initial_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -145,6 +147,17 @@ impl LtpCla {
         self.peer_timings.read().await.get(&engine_id).copied()
     }
 
+    /// Maximum single-bundle byte size that can fit both `max_block_size` and the engine's
+    /// atomic outbound data queue capacity.
+    #[must_use]
+    fn effective_max_single_block_size(&self) -> u64 {
+        hardy_ltp::engine::Engine::max_single_block_bytes(
+            self.config.max_block_size,
+            self.config.max_segment_payload_len,
+            self.config.max_outbound_segments,
+        )
+    }
+
     /// Returns the initialisation parameters for registering this CLA with the BPA.
     ///
     /// Declares 2 lanes:
@@ -155,7 +168,7 @@ impl LtpCla {
         ClaInit {
             address_type: None,
             lane_count: NonZeroU32::new(2),
-            max_bundle_size: NonZeroU64::new(self.config.max_block_size),
+            max_bundle_size: NonZeroU64::new(self.effective_max_single_block_size()),
         }
     }
 
@@ -255,6 +268,8 @@ impl LtpCla {
         let inner_guard = self.inner.read().await;
         if let Some(ref inner) = *inner_guard {
             inner.telemetry_rx.borrow().clone()
+        } else if let Some(ref startup_snap) = *self.last_startup_snapshot.read().await {
+            startup_snap.clone()
         } else {
             let mut snap = LtpDriverSnapshot::default();
             if let crate::config::TransportMode::KissTcp {
@@ -395,14 +410,27 @@ impl Cla for LtpCla {
             self.initial_paused
                 .load(std::sync::atomic::Ordering::Acquire),
         );
+        *self.last_startup_snapshot.write().await = None;
         let local_addr = match addr_rx.await {
             Ok(Ok(addr)) => addr,
             Ok(Err(e)) => {
-                tracing::error!("LTP CLA driver failed to bind: {e}");
+                tracing::error!("LTP CLA driver failed to start: {e}");
+                let mut snap = telemetry_rx.borrow().clone();
+                if snap.last_error.is_none() {
+                    snap.last_error = Some(format!("LTP CLA driver failed to start: {e}"));
+                }
+                *self.last_startup_snapshot.write().await = Some(snap);
                 return;
             }
             Err(_) => {
                 tracing::error!("LTP CLA driver dropped address channel without reporting");
+                let mut snap = telemetry_rx.borrow().clone();
+                if snap.last_error.is_none() {
+                    snap.last_error = Some(
+                        "LTP CLA driver dropped address channel without reporting".to_string(),
+                    );
+                }
+                *self.last_startup_snapshot.write().await = Some(snap);
                 return;
             }
         };
@@ -513,9 +541,8 @@ impl Cla for LtpCla {
             (inner.cmd_tx.clone(), inner.max_bundle_size)
         };
 
-        let effective_cap = max_bundle_size.map_or(self.config.max_block_size, |c| {
-            c.get().min(self.config.max_block_size)
-        });
+        let local_cap = self.effective_max_single_block_size();
+        let effective_cap = max_bundle_size.map_or(local_cap, |c| c.get().min(local_cap));
         if total_len > effective_cap {
             return Err(hardy_bpa::cla::Error::PayloadTooLarge {
                 size: total_len,

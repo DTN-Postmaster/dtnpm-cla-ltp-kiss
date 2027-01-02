@@ -79,8 +79,8 @@ impl TimerKey {
 
 /// Table of active timers indexed by key with monotonic deadline timestamps.
 ///
-/// Uses dual indexing: a map by key for O(1) updates/cancellations and an ordered set
-/// by `(deadline, key)` for O(1) earliest-deadline inspection and O(log N) expired polling.
+/// Uses dual indexing: a map by key for `O(log N)` updates/cancellations and an ordered set
+/// by `(deadline, key)` for `O(1)` earliest-deadline inspection and `O(log N)` expired polling.
 #[derive(Debug, Clone, Default)]
 pub struct TimerTable {
     by_key: BTreeMap<TimerKey, u64>,
@@ -147,5 +147,40 @@ impl TimerTable {
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         self.by_deadline.first().map(|&(d, _)| d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::EngineId;
+
+    #[test]
+    fn cancel_session_removes_all_timer_kind_variants_and_preserves_other_sessions() {
+        let s1 = SessionId {
+            originator: EngineId(1),
+            number: 1,
+        };
+        let s2 = SessionId {
+            originator: EngineId(1),
+            number: 2,
+        };
+
+        let mut table = TimerTable::new();
+        table.set(TimerKey::inactivity(s1, false), 10);
+        table.set(TimerKey::inactivity(s1, true), 20);
+        table.set(TimerKey::checkpoint(s1, 1), 30);
+        table.set(TimerKey::checkpoint(s1, u64::MAX), 40);
+        table.set(TimerKey::report(s1, 1), 50);
+        table.set(TimerKey::report(s1, u64::MAX), 60);
+        table.set(TimerKey::cancel(s1, false), 70);
+        table.set(TimerKey::cancel(s1, true), 80);
+
+        table.set(TimerKey::checkpoint(s2, 1), 90);
+
+        table.cancel_session(s1);
+        assert_eq!(table.next_deadline(), Some(90));
+        assert_eq!(table.poll_expired(100), Some(TimerKey::checkpoint(s2, 1)));
+        assert_eq!(table.poll_expired(100), None);
     }
 }

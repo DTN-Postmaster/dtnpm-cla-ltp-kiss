@@ -17,8 +17,9 @@ use hardy_async::TaskPool;
 use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, TransferOutcome};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
+use hardy_ltp::bounded::BoundedMap;
 use hardy_ltp::engine::{Engine, EngineConfig, Notice};
-use hardy_ltp::kiss::{Command, decode_frame, encode_frame};
+use hardy_ltp::kiss::{Command, FEND, decode_next_with_limit, encode_frame};
 use hardy_ltp::segment::{Extension, Segment};
 use hardy_ltp::types::{EngineId, SessionId};
 
@@ -212,24 +213,68 @@ impl GreenReassembly {
             return None;
         }
         let total = self.total_len?;
-        let drained = std::mem::take(&mut self.chunks);
-        *total_green_bytes = total_green_bytes.saturating_sub(self.stored_bytes);
-        self.stored_bytes = 0;
 
         if total == 0 {
+            self.chunks.clear();
+            *total_green_bytes = total_green_bytes.saturating_sub(self.stored_bytes);
+            self.stored_bytes = 0;
             return Some(Vec::new());
         }
-        if drained.len() == 1
-            && let Some((start, buf)) = drained.into_iter().next()
-            && start == 0
-            && buf.len() == total
+
+        // Fast path: single coalesced chunk covering exact [0..total) with zero extra copy.
+        if self.chunks.len() == 1
+            && self
+                .chunks
+                .first_key_value()
+                .is_some_and(|(&start, buf)| start == 0 && buf.len() == total)
+            && let Some((_, buf)) = self.chunks.pop_first()
         {
+            *total_green_bytes = total_green_bytes.saturating_sub(self.stored_bytes);
+            self.stored_bytes = 0;
             return Some(buf);
         }
 
-        // Fallback linear copy (unreachable while coalesced, preserves general chunk invariant)
-        None
+        // Non-destructive linear fallback if multiple adjacent/overlapping chunks cover 0..total.
+        let mut out = vec![0u8; total];
+        let mut covered = 0usize;
+        for (&start, chunk) in &self.chunks {
+            if start > covered {
+                return None;
+            }
+            let copy_end = start.saturating_add(chunk.len()).min(total);
+            if copy_end > start {
+                let copy_len = copy_end - start;
+                out[start..copy_end].copy_from_slice(&chunk[..copy_len]);
+                covered = covered.max(copy_end);
+            }
+            if covered == total {
+                break;
+            }
+        }
+        if covered != total {
+            return None;
+        }
+
+        self.chunks.clear();
+        *total_green_bytes = total_green_bytes.saturating_sub(self.stored_bytes);
+        self.stored_bytes = 0;
+        Some(out)
     }
+}
+
+const CLOSED_SEND_PEERS_CAPACITY: usize = 1024;
+const DEFAULT_GREEN_REASSEMBLY_TTL: Duration = Duration::from_secs(60);
+const MAX_KISS_ACCUMULATOR: usize = 2 * 1024 * 1024; // 2 MiB
+
+enum KissDrainOutcome {
+    Ok,
+    Aborted,
+    WriteError,
+}
+
+enum KissPendingSegment {
+    NextOutput,
+    CtrlIndex(usize),
 }
 
 /// The background task running the LTP engine.
@@ -251,9 +296,11 @@ pub struct Driver {
     engine_to_addr: HashMap<EngineId, SocketAddr>,
     addr_to_engine: HashMap<SocketAddr, EngineId>,
     engine_to_node: HashMap<EngineId, NodeId>,
-    pending_transfers: HashMap<SessionId, Id>,
+    pending_transfers: HashMap<SessionId, (Id, EngineId)>,
+    closed_send_peers: BoundedMap<SessionId, EngineId>,
     green_reassemblies: HashMap<SessionId, GreenReassembly>,
     total_green_bytes: usize,
+    green_reassembly_ttl: Duration,
     paused: bool,
 }
 
@@ -304,6 +351,62 @@ fn is_report_segment(bytes: &[u8]) -> bool {
     bytes.first().is_some_and(|&first| first == 8)
 }
 
+fn is_cancel_receiver_segment(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|&first| first == 14)
+}
+
+/// Returns true for control responses that must bypass a `WaitForReport` half-duplex pause:
+/// - Inbound-session responses (`RS` = type 8, `CAS` = type 13) where `session.originator != local_engine_id`
+///   (preventing bidirectional half-duplex deadlocks when both stations emit checkpoints concurrently).
+/// - `CAR` (type 15) acknowledging a peer's `CancelReceiver` on a non-awaited local session
+///   (an awaited-session `CR` unpauses the pacer directly via `on_session_cancelled`).
+///
+/// Per ADR-0015 §2, `RA` (type 9) for unrelated or stale local outbound sessions remains held
+/// until the awaited session's `RS` arrives or `turnaround_timeout` elapses.
+fn is_wait_for_report_bypass_ctrl(
+    bytes: &[u8],
+    local_engine_id: EngineId,
+    awaiting_session: Option<SessionId>,
+) -> bool {
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let Ok(session) = Segment::peek_session(bytes) else {
+        return false;
+    };
+    match first {
+        8 | 13 => session.originator != local_engine_id,
+        15 => session.originator == local_engine_id && awaiting_session != Some(session),
+        _ => false,
+    }
+}
+
+/// Sleeps for `delay` if `Some` and non-zero, yields immediately if `Some(Duration::ZERO)`,
+/// or pends indefinitely if `None`.
+async fn sleep_optional(delay: Option<Duration>) {
+    match delay {
+        Some(d) if !d.is_zero() => tokio::time::sleep(d).await,
+        Some(_) => {}
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Computes the combined next sleep delay across the LTP engine timer and active Green reassembly TTLs.
+fn next_wakeup_delay(
+    engine_deadline_micros: Option<u64>,
+    now_micros: u64,
+    green_expiry_delay: Option<Duration>,
+) -> Option<Duration> {
+    let engine_delay = engine_deadline_micros
+        .map(|deadline| Duration::from_micros(deadline.saturating_sub(now_micros)));
+    match (engine_delay, green_expiry_delay) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 struct HalfDuplexPacer {
     enabled: bool,
     mode: crate::config::TurnaroundMode,
@@ -327,6 +430,10 @@ impl HalfDuplexPacer {
 
     fn is_paused(&self, now: tokio::time::Instant) -> bool {
         self.enabled && self.pause_deadline.is_some_and(|dl| now < dl)
+    }
+
+    fn allows_inbound_ctrl_bypass(&self) -> bool {
+        self.enabled && self.mode == crate::config::TurnaroundMode::WaitForReport
     }
 
     fn on_checkpoint_sent(&mut self, session: Option<SessionId>) {
@@ -366,6 +473,23 @@ impl HalfDuplexPacer {
                     "Half-duplex: ignoring Report Segment for session {received:?} (awaiting {expected:?}); keeping transmission queue paused"
                 );
             }
+        }
+    }
+
+    fn on_session_cancelled(&mut self, session: Option<SessionId>) {
+        if !self.enabled
+            || self.mode != crate::config::TurnaroundMode::WaitForReport
+            || self.pause_deadline.is_none()
+        {
+            return;
+        }
+        if let (Some(expected), Some(received)) = (self.awaiting_session, session)
+            && expected == received
+        {
+            debug!(
+                "Half-duplex: CancelReceiver received for awaiting session {received}, unpausing transmission queue immediately"
+            );
+            self.clear_pause();
         }
     }
 
@@ -440,27 +564,26 @@ impl Driver {
                 )
             })
             .await;
-            let session_store = match open_result {
-                Ok(Ok(store)) => store,
-                Ok(Err(err)) => {
-                    warn!(
-                        "Failed to open persistent LTP session state for Engine {:?}: {err}; falling back to in-memory session counter",
-                        config.engine_id
-                    );
-                    SessionCounterStore::in_memory(
-                        config.initial_session_number.unwrap_or(1).max(1),
-                        config.session_block_size,
-                    )
-                }
+            let open_res: std::io::Result<SessionCounterStore> = match open_result {
+                Ok(inner) => inner,
+                Err(join_err) => Err(std::io::Error::other(format!(
+                    "blocking task failed while opening LTP session state: {join_err}"
+                ))),
+            };
+            let session_store = match open_res {
+                Ok(store) => store,
                 Err(err) => {
-                    warn!(
-                        "Blocking task failed while opening LTP session state for Engine {:?}: {err}; falling back to in-memory session counter",
+                    error!(
+                        "Failed to open persistent LTP session state for Engine {:?}: {err}; refusing to start driver (fail-closed)",
                         config.engine_id
                     );
-                    SessionCounterStore::in_memory(
-                        config.initial_session_number.unwrap_or(1).max(1),
-                        config.session_block_size,
-                    )
+                    let mut st = telemetry_tx.borrow().clone();
+                    st.transport_connected = false;
+                    st.last_error = Some(format!("LTP session persistence failed: {err}"));
+                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                    let _ = telemetry_tx.send(st);
+                    let _ = addr_tx.send(Err(err));
+                    return;
                 }
             };
             let engine_cfg = EngineConfig {
@@ -521,8 +644,10 @@ impl Driver {
                 addr_to_engine: HashMap::new(),
                 engine_to_node: HashMap::new(),
                 pending_transfers: HashMap::new(),
+                closed_send_peers: BoundedMap::new(CLOSED_SEND_PEERS_CAPACITY),
                 green_reassemblies: HashMap::new(),
                 total_green_bytes: 0,
+                green_reassembly_ttl: DEFAULT_GREEN_REASSEMBLY_TTL,
                 paused: initial_paused,
             };
 
@@ -541,14 +666,36 @@ impl Driver {
                 );
             }
 
+            driver.clear_green_reassemblies();
+
             // Clean shutdown: notify all remaining pending transfers with Failed outcome
-            for (_session, bundle_id) in driver.pending_transfers.drain() {
+            for (_session, (bundle_id, _peer)) in driver.pending_transfers.drain() {
                 let _ = driver
                     .sink
                     .transfer_outcome(&bundle_id, TransferOutcome::Failed)
                     .await;
             }
         })
+    }
+
+    fn resolve_local_session_peer(&self, session: &SessionId) -> Option<EngineId> {
+        self.engine
+            .peer_for_session(session)
+            .or_else(|| self.pending_transfers.get(session).map(|(_, peer)| *peer))
+            .or_else(|| self.closed_send_peers.get(session).copied())
+    }
+
+    fn clear_green_reassemblies(&mut self) {
+        self.green_reassemblies.clear();
+        self.total_green_bytes = 0;
+    }
+
+    fn next_green_expiry_delay(&self, now: Instant) -> Option<Duration> {
+        self.green_reassemblies
+            .values()
+            .filter_map(|r| r.last_update.checked_add(self.green_reassembly_ttl))
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(now))
     }
 
     fn remove_green_reassembly(&mut self, session: &SessionId) {
@@ -568,6 +715,40 @@ impl Driver {
             keep
         });
         self.total_green_bytes = self.total_green_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn sync_telemetry_counters(
+        &self,
+        tx_delta: u64,
+        rx_delta: u64,
+        pacer: Option<&HalfDuplexPacer>,
+    ) {
+        let mut st = self.telemetry_tx.borrow().clone();
+        st.transport_connected = true;
+        st.tx_frames = st.tx_frames.saturating_add(tx_delta);
+        st.rx_frames = st.rx_frames.saturating_add(rx_delta);
+        st.rtx_count = self.engine.rtx_count();
+        st.active_tx_sessions = self.engine.active_send_sessions();
+        st.active_rx_sessions = self.engine.active_recv_sessions();
+        if let Some(p) = pacer {
+            st.turnaround = p.turnaround_dto();
+            st.ptt_tx = st.active_tx_sessions > 0;
+        }
+        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+        let _ = self.telemetry_tx.send(st);
+    }
+
+    /// Updates the bidirectional `engine_to_addr` <-> `addr_to_engine` mapping for `peer_engine`,
+    /// removing any superseded reverse entry so rotating ephemeral ports cannot grow `addr_to_engine`
+    /// unboundedly past `max_udp_peer_map_entries`.
+    fn update_peer_addr_mapping(&mut self, peer_engine: EngineId, peer_addr: SocketAddr) {
+        if let Some(old_addr) = self.engine_to_addr.insert(peer_engine, peer_addr)
+            && old_addr != peer_addr
+            && self.addr_to_engine.get(&old_addr) == Some(&peer_engine)
+        {
+            self.addr_to_engine.remove(&old_addr);
+        }
+        self.addr_to_engine.insert(peer_addr, peer_engine);
     }
 
     /// Removes any tracking entries for `engine_id` from the bounded dynamic-peer queue while
@@ -640,8 +821,7 @@ impl Driver {
             self.addr_to_engine
                 .retain(|_, id| self.static_peers.contains_key(id));
         }
-        self.addr_to_engine.insert(peer_addr, peer_engine);
-        self.engine_to_addr.insert(peer_engine, peer_addr);
+        self.update_peer_addr_mapping(peer_engine, peer_addr);
 
         if !evicted_addrs.is_empty() {
             let sink = self.sink.clone();
@@ -767,23 +947,11 @@ impl Driver {
 
         loop {
             let now = self.now_micros();
-            let next_timer = self.engine.next_timer_deadline();
-
-            // Calculate duration to next deadline
-            let timer_future = async {
-                match next_timer {
-                    Some(deadline) if deadline > now => {
-                        tokio::time::sleep(Duration::from_micros(deadline - now)).await;
-                    }
-                    Some(_) => {
-                        // Expired or due immediately
-                    }
-                    None => {
-                        // Indefinite sleep until interrupted by other events
-                        std::future::pending::<()>().await;
-                    }
-                }
-            };
+            let wakeup_delay = next_wakeup_delay(
+                self.engine.next_timer_deadline(),
+                now,
+                self.next_green_expiry_delay(Instant::now()),
+            );
 
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -822,7 +990,7 @@ impl Driver {
 
                     let peer_engine = if session.originator != self.config.engine_id {
                         session.originator
-                    } else if let Some(peer) = self.engine.peer_for_session(&session) {
+                    } else if let Some(peer) = self.resolve_local_session_peer(&session) {
                         peer
                     } else if let Some(&cached) = self.addr_to_engine.get(&peer_addr) {
                         cached
@@ -876,18 +1044,20 @@ impl Driver {
                             self.addr_to_engine
                                 .retain(|_, id| self.static_peers.contains_key(id));
                         }
-                        self.addr_to_engine.insert(peer_addr, peer_engine);
-                        self.engine_to_addr.insert(peer_engine, peer_addr);
+                        self.update_peer_addr_mapping(peer_engine, peer_addr);
                     } else {
                         self.record_dynamic_udp_peer(peer_engine, peer_addr);
                     }
+                    self.sync_telemetry_counters(0, 1, None);
                 }
 
-                // 2. Timer expiration
-                _ = timer_future => {
+                // 2. Timer expiration (engine timers + unconditional Green expiry sweep)
+                _ = sleep_optional(wakeup_delay) => {
                     if !self.paused {
                         let now = self.now_micros();
                         self.engine.handle_timer_tick(now);
+                        self.prune_expired_green_reassemblies(self.green_reassembly_ttl);
+                        self.sync_telemetry_counters(0, 0, None);
                     }
                 }
 
@@ -910,6 +1080,84 @@ impl Driver {
         }
 
         Ok(())
+    }
+
+    async fn drain_kiss_outputs(
+        &mut self,
+        writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        server_addr: SocketAddr,
+        port: u8,
+        pacing: &KissPacingConfig,
+        leaky_bucket: &mut Option<LeakyBucket>,
+        pacer: &mut HalfDuplexPacer,
+    ) -> KissDrainOutcome {
+        let local_engine_id = self.config.engine_id;
+        loop {
+            let now_inst = tokio::time::Instant::now();
+            let paused = pacer.is_paused(now_inst);
+
+            // Peek before acquiring rate-limit tokens and writing so a write error or abort
+            // never loses a popped segment (especially un-retried ACKs like RA/CAS/CAR).
+            let (source_kind, is_cp, cp_session, frame) = if !paused {
+                let Some((_peer, bytes)) = self.engine.peek_output() else {
+                    return KissDrainOutcome::Ok;
+                };
+                let is_cp = is_checkpoint_segment(bytes);
+                let cp_session = if is_cp {
+                    Segment::peek_session(bytes).ok()
+                } else {
+                    None
+                };
+                let payload = pad_segment_for_tnc(bytes, pacing.min_frame_len);
+                let mut frame = Vec::new();
+                encode_frame(port, Command::Data, &payload, &mut frame);
+                (KissPendingSegment::NextOutput, is_cp, cp_session, frame)
+            } else if pacer.allows_inbound_ctrl_bypass() {
+                let awaiting = pacer.awaiting_session;
+                let Some((ctrl_idx, _peer, bytes)) = self.engine.peek_ctrl_matching(|b| {
+                    is_wait_for_report_bypass_ctrl(b, local_engine_id, awaiting)
+                }) else {
+                    return KissDrainOutcome::Ok;
+                };
+                let payload = pad_segment_for_tnc(bytes, pacing.min_frame_len);
+                let mut frame = Vec::new();
+                encode_frame(port, Command::Data, &payload, &mut frame);
+                (KissPendingSegment::CtrlIndex(ctrl_idx), false, None, frame)
+            } else {
+                return KissDrainOutcome::Ok;
+            };
+
+            if let Some(shaper) = leaky_bucket.as_mut() {
+                let aborted = tokio::select! {
+                    _ = shaper.acquire(frame.len()) => false,
+                    _ = self.abort_notify.notified() => true,
+                };
+                if aborted {
+                    pacer.clear_pause();
+                    return KissDrainOutcome::Aborted;
+                }
+            }
+
+            if let Err(e) = writer.write_all(&frame).await {
+                warn!("KISS TCP write error to {server_addr}: {e}");
+                return KissDrainOutcome::WriteError;
+            }
+
+            // Pop only after the wire write succeeded.
+            match source_kind {
+                KissPendingSegment::NextOutput => {
+                    let _ = self.engine.poll_output();
+                }
+                KissPendingSegment::CtrlIndex(idx) => {
+                    let _ = self.engine.remove_ctrl_at(idx);
+                }
+            }
+
+            if is_cp {
+                pacer.on_checkpoint_sent(cp_session);
+            }
+            self.sync_telemetry_counters(1, 0, Some(pacer));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -935,7 +1183,9 @@ impl Driver {
             ),
         );
         let connect_timeout = Duration::from_secs(5);
-        const MAX_KISS_ACCUMULATOR: usize = 2 * 1024 * 1024; // 2 MiB
+        let max_kiss_frame_size = usize::try_from(self.config.max_block_size.saturating_add(4096))
+            .unwrap_or(MAX_KISS_ACCUMULATOR)
+            .clamp(4096, MAX_KISS_ACCUMULATOR);
         let cancel = self.tasks.cancel_token().clone();
 
         'reconnect_loop: loop {
@@ -991,6 +1241,9 @@ impl Driver {
                     let (mut reader, mut writer) = stream.into_split();
                     let mut raw_rx_buf = vec![0u8; 4096];
                     let mut kiss_accumulator = Vec::with_capacity(8192);
+                    // Tracks whether we are skipping the remainder of an oversized/overflowed
+                    // KISS frame until its closing FEND so tails cannot be smuggled across reads.
+                    let mut discarding_until_fend = false;
 
                     let mut leaky_bucket = pacing
                         .rate_limit_bytes_per_sec
@@ -998,56 +1251,26 @@ impl Driver {
                     let mut pacer = HalfDuplexPacer::new(&pacing);
 
                     // Drain any output segments queued while disconnected obeying pacing and shaper
-                    let mut write_err = false;
-                    if !pacer.is_paused(tokio::time::Instant::now()) {
-                        while let Some((_peer, bytes)) = self.engine.poll_output() {
-                            let is_cp = is_checkpoint_segment(&bytes);
-                            let payload = pad_segment_for_tnc(&bytes, pacing.min_frame_len);
-                            let mut frame = Vec::new();
-                            encode_frame(port, Command::Data, &payload, &mut frame);
+                    let initial_outcome = self
+                        .drain_kiss_outputs(
+                            &mut writer,
+                            server_addr,
+                            port,
+                            &pacing,
+                            &mut leaky_bucket,
+                            &mut pacer,
+                        )
+                        .await;
 
-                            if let Some(ref mut shaper) = leaky_bucket {
-                                let aborted = tokio::select! {
-                                    _ = shaper.acquire(frame.len()) => false,
-                                    _ = self.abort_notify.notified() => true,
-                                };
-                                if aborted {
-                                    pacer.clear_pause();
-                                    write_err = true;
-                                    break;
-                                }
-                            }
-
-                            if let Err(e) = writer.write_all(&frame).await {
-                                warn!("KISS TCP initial write error to {server_addr}: {e}");
-                                write_err = true;
-                                break;
-                            }
-
-                            if is_cp {
-                                pacer.on_checkpoint_sent(Segment::peek_session(&bytes).ok());
-                                break;
-                            }
-                        }
-                    }
-
-                    if !write_err {
-                        let disconnect_reason = 'connected_loop: loop {
+                    let disconnect_reason = match initial_outcome {
+                        KissDrainOutcome::WriteError => "initial write error",
+                        KissDrainOutcome::Ok | KissDrainOutcome::Aborted => 'connected_loop: loop {
                             let now = self.now_micros();
-                            let next_timer = self.engine.next_timer_deadline();
-
-                            let timer_future = async {
-                                match next_timer {
-                                    Some(deadline) if deadline > now => {
-                                        tokio::time::sleep(Duration::from_micros(deadline - now))
-                                            .await;
-                                    }
-                                    Some(_) => {}
-                                    None => {
-                                        std::future::pending::<()>().await;
-                                    }
-                                }
-                            };
+                            let wakeup_delay = next_wakeup_delay(
+                                self.engine.next_timer_deadline(),
+                                now,
+                                self.next_green_expiry_delay(Instant::now()),
+                            );
 
                             let pacer_deadline = pacer.next_deadline();
                             let pacer_future = async {
@@ -1065,17 +1288,12 @@ impl Driver {
                                 _ = pacer_future => {
                                     debug!("Half-duplex: pacer turnaround deadline elapsed, unpausing");
                                     pacer.clear_pause();
+                                    self.sync_telemetry_counters(0, 0, Some(&pacer));
                                 }
                                 read_res = reader.read(&mut raw_rx_buf) => {
                                     match read_res {
                                         Ok(0) => {
                                             warn!("KISS TCP server at {server_addr} closed connection (EOF)");
-                                            let mut st = self.telemetry_tx.borrow().clone();
-                                            st.transport_connected = false;
-                                            st.ptt_tx = false;
-                                            st.turnaround = None;
-                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                            let _ = self.telemetry_tx.send(st);
                                             break "server closed connection (EOF)";
                                         }
                                         Ok(n) => {
@@ -1084,36 +1302,67 @@ impl Driver {
                                                     "KISS accumulator exceeded {MAX_KISS_ACCUMULATOR} bytes, dropping corrupt buffer"
                                                 );
                                                 kiss_accumulator.clear();
+                                                discarding_until_fend = true;
                                             }
                                             kiss_accumulator.extend_from_slice(&raw_rx_buf[..n]);
 
                                             // Extract all complete KISS frames with linear O(N) cursor traversal
                                             let mut offset = 0;
                                             while offset < kiss_accumulator.len() {
-                                                match decode_frame(&kiss_accumulator[offset..]) {
-                                                    Ok(Some((frame, consumed))) => {
+                                                if discarding_until_fend {
+                                                    if let Some(rel) = kiss_accumulator[offset..]
+                                                        .iter()
+                                                        .position(|&b| b == FEND)
+                                                    {
+                                                        offset += rel + 1;
+                                                        discarding_until_fend = false;
+                                                        continue;
+                                                    }
+                                                    offset = kiss_accumulator.len();
+                                                    break;
+                                                }
+                                                match decode_next_with_limit(
+                                                    &kiss_accumulator[offset..],
+                                                    max_kiss_frame_size,
+                                                ) {
+                                                    Ok((Some(frame), consumed)) => {
                                                         offset += consumed;
                                                         if frame.port != port {
                                                             continue;
                                                         }
                                                         if frame.command == Command::Data {
-                                                            let peeked_session =
+                                                            let Ok(session) =
                                                                 Segment::peek_session(&frame.payload)
-                                                                    .ok();
+                                                            else {
+                                                                trace!(
+                                                                    "discarding malformed KISS LTP segment (unparseable session header)"
+                                                                );
+                                                                continue;
+                                                            };
                                                             let now = self.now_micros();
                                                             // Dynamic peer identification on KISS frames (supports shared TNC / multi-station)
-                                                            let peer_engine = if let Some(session) =
-                                                                peeked_session
+                                                            let peer_engine = if session.originator != self.config.engine_id {
+                                                                session.originator
+                                                            } else if let Some(peer) =
+                                                                self.resolve_local_session_peer(&session)
                                                             {
-                                                                if session.originator != self.config.engine_id {
-                                                                    session.originator
-                                                                } else if let Some(peer) = self.engine.peer_for_session(&session) {
-                                                                    peer
-                                                                } else {
-                                                                    self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
-                                                                }
+                                                                peer
+                                                            } else if let (1, Some(&only_peer)) = (
+                                                                self.static_peers.len(),
+                                                                self.static_peers.keys().next(),
+                                                            ) {
+                                                                only_peer
+                                                            } else if let (1, Some(&only_peer)) = (
+                                                                self.engine_to_addr.len(),
+                                                                self.engine_to_addr.keys().next(),
+                                                            ) {
+                                                                only_peer
                                                             } else {
-                                                                self.engine_to_addr.keys().copied().next().unwrap_or(EngineId(2))
+                                                                warn!(
+                                                                    "rejecting KISS-TCP LTP segment for unknown local session {:?} with ambiguous peer",
+                                                                    session
+                                                                );
+                                                                continue;
                                                             };
                                                             if !self.allow_unidentified_rf
                                                                 && !self
@@ -1134,21 +1383,25 @@ impl Driver {
                                                                     now,
                                                                 )
                                                                 .is_ok();
-                                                            if parsed_ok
-                                                                && is_report_segment(&frame.payload)
-                                                            {
-                                                                pacer.on_report_received(
-                                                                    peeked_session,
-                                                                );
+                                                            if parsed_ok {
+                                                                if is_report_segment(&frame.payload)
+                                                                {
+                                                                    pacer.on_report_received(Some(
+                                                                        session,
+                                                                    ));
+                                                                } else if is_cancel_receiver_segment(
+                                                                    &frame.payload,
+                                                                ) {
+                                                                    pacer.on_session_cancelled(
+                                                                        Some(session),
+                                                                    );
+                                                                }
                                                             }
-                                                            let mut st = self.telemetry_tx.borrow().clone();
-                                                            st.transport_connected = true;
-                                                            st.rx_frames = st.rx_frames.saturating_add(1);
-                                                            st.active_tx_sessions = self.engine.active_send_sessions();
-                                                            st.active_rx_sessions = self.engine.active_recv_sessions();
-                                                            st.turnaround = pacer.turnaround_dto();
-                                                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                                                            let _ = self.telemetry_tx.send(st);
+                                                            self.sync_telemetry_counters(
+                                                                0,
+                                                                1,
+                                                                Some(&pacer),
+                                                            );
                                                         } else if frame.command == Command::SetHardware {
                                                             let decoded = dtnpm_core::kiss_hw::decode_hardware_payload(
                                                                 hardware_profile,
@@ -1164,16 +1417,31 @@ impl Driver {
                                                             let _ = self.telemetry_tx.send(st);
                                                         }
                                                     }
-                                                    Ok(None) => break,
-                                                    Err(_) => {
-                                                        // Skip malformed bytes up to the next FEND (0xC0) so decoder never stalls
-                                                        if let Some(rel) = kiss_accumulator[offset + 1..]
-                                                            .iter()
-                                                            .position(|&b| b == 0xC0)
+                                                    Ok((None, consumed)) => {
+                                                        offset += consumed;
+                                                        break;
+                                                    }
+                                                    Err(err) => {
+                                                        warn!(
+                                                            "KISS frame decode error: {err}; resyncing to next FEND"
+                                                        );
+                                                        // Skip leading FENDs and discard up through the closing FEND (0xC0).
+                                                        // If no closing FEND has arrived yet, mark discarding_until_fend so
+                                                        // subsequent TCP reads cannot smuggle the frame's tail as a new frame.
+                                                        let cur = &kiss_accumulator[offset..];
+                                                        let mut skip = 0;
+                                                        while skip < cur.len() && cur[skip] == FEND
                                                         {
-                                                            offset += 1 + rel;
+                                                            skip += 1;
+                                                        }
+                                                        if let Some(rel) = cur[skip..]
+                                                            .iter()
+                                                            .position(|&b| b == FEND)
+                                                        {
+                                                            offset += skip + rel + 1;
                                                         } else {
                                                             offset = kiss_accumulator.len();
+                                                            discarding_until_fend = true;
                                                         }
                                                     }
                                                 }
@@ -1189,9 +1457,11 @@ impl Driver {
                                     }
                                 }
 
-                                _ = timer_future => {
+                                _ = sleep_optional(wakeup_delay) => {
                                     let now = self.now_micros();
                                     self.engine.handle_timer_tick(now);
+                                    self.prune_expired_green_reassemblies(self.green_reassembly_ttl);
+                                    self.sync_telemetry_counters(0, 0, Some(&pacer));
                                 }
 
                                 cmd = self.cmd_rx.recv() => {
@@ -1238,65 +1508,39 @@ impl Driver {
                             }
 
                             // Drain outputs over KISS obeying half-duplex pacing and leaky-bucket rate limiting
-                            if !pacer.is_paused(tokio::time::Instant::now()) {
-                                while let Some((_peer, bytes)) = self.engine.poll_output() {
-                                    let is_cp = is_checkpoint_segment(&bytes);
-                                    let payload = pad_segment_for_tnc(&bytes, pacing.min_frame_len);
-                                    let mut frame = Vec::new();
-                                    encode_frame(port, Command::Data, &payload, &mut frame);
-
-                                    if let Some(ref mut shaper) = leaky_bucket {
-                                        let aborted = tokio::select! {
-                                            _ = shaper.acquire(frame.len()) => false,
-                                            _ = self.abort_notify.notified() => true,
-                                        };
-                                        if aborted {
-                                            pacer.clear_pause();
-                                            break;
-                                        }
-                                    }
-
-                                    if let Err(e) = writer.write_all(&frame).await {
-                                        warn!("KISS TCP write error to {server_addr}: {e}");
-                                        break 'connected_loop "write error";
-                                    }
-
-                                    if is_cp {
-                                        pacer
-                                            .on_checkpoint_sent(Segment::peek_session(&bytes).ok());
-                                    }
-                                    {
-                                        let mut st = self.telemetry_tx.borrow().clone();
-                                        st.transport_connected = true;
-                                        st.tx_frames = st.tx_frames.saturating_add(1);
-                                        st.active_tx_sessions = self.engine.active_send_sessions();
-                                        st.active_rx_sessions = self.engine.active_recv_sessions();
-                                        st.turnaround = pacer.turnaround_dto();
-                                        st.ptt_tx = st.active_tx_sessions > 0;
-                                        st.updated_at_ms =
-                                            dtnpm_core::cla_supervisor::now_epoch_ms();
-                                        let _ = self.telemetry_tx.send(st);
-                                    }
-                                    if is_cp {
-                                        break;
-                                    }
-                                }
+                            if matches!(
+                                self.drain_kiss_outputs(
+                                    &mut writer,
+                                    server_addr,
+                                    port,
+                                    &pacing,
+                                    &mut leaky_bucket,
+                                    &mut pacer,
+                                )
+                                .await,
+                                KissDrainOutcome::WriteError
+                            ) {
+                                break 'connected_loop "write error";
                             }
 
                             self.drain_notices().await?;
-                        };
-                        {
-                            let mut st = self.telemetry_tx.borrow().clone();
-                            st.transport_connected = false;
-                            st.ptt_tx = false;
-                            st.last_error = Some(disconnect_reason.to_string());
-                            st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                            let _ = self.telemetry_tx.send(st);
-                        }
-                        debug!(
-                            "KISS TCP session ended ({disconnect_reason}); will reconnect with backoff"
-                        );
+                        },
+                    };
+                    {
+                        let mut st = self.telemetry_tx.borrow().clone();
+                        st.transport_connected = false;
+                        st.ptt_tx = false;
+                        st.turnaround = None;
+                        st.rtx_count = self.engine.rtx_count();
+                        st.active_tx_sessions = self.engine.active_send_sessions();
+                        st.active_rx_sessions = self.engine.active_recv_sessions();
+                        st.last_error = Some(disconnect_reason.to_string());
+                        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                        let _ = self.telemetry_tx.send(st);
                     }
+                    debug!(
+                        "KISS TCP session ended ({disconnect_reason}); will reconnect with backoff"
+                    );
                 }
                 Ok(Err(e)) => {
                     warn!("Failed to connect to KISS TCP server at {server_addr}: {e}");
@@ -1318,19 +1562,11 @@ impl Driver {
 
             loop {
                 let now = self.now_micros();
-                let next_timer = self.engine.next_timer_deadline();
-
-                let timer_future = async {
-                    match next_timer {
-                        Some(deadline) if deadline > now => {
-                            tokio::time::sleep(Duration::from_micros(deadline - now)).await;
-                        }
-                        Some(_) => {}
-                        None => {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                };
+                let wakeup_delay = next_wakeup_delay(
+                    self.engine.next_timer_deadline(),
+                    now,
+                    self.next_green_expiry_delay(Instant::now()),
+                );
 
                 tokio::select! {
                     _ = cancel.cancelled() => {
@@ -1343,9 +1579,10 @@ impl Driver {
                         break;
                     }
 
-                    _ = timer_future => {
+                    _ = sleep_optional(wakeup_delay) => {
                         let now = self.now_micros();
                         self.engine.handle_timer_tick(now);
+                        self.prune_expired_green_reassemblies(self.green_reassembly_ttl);
                         self.drain_notices().await?;
                     }
 
@@ -1390,10 +1627,18 @@ impl Driver {
                 let now = self.now_micros();
                 let next_session = self.engine.next_session_number();
                 if let Err(err) = self.session_store.ensure_reserved_async(next_session).await {
-                    warn!(
-                        "Failed to persist next LTP session block for Engine {:?}: {err}",
+                    error!(
+                        "Failed to persist next LTP session block for Engine {:?}: {err}; refusing transmission (fail-closed)",
                         self.config.engine_id
                     );
+                    {
+                        let mut st = self.telemetry_tx.borrow().clone();
+                        st.last_error = Some(format!("LTP session persistence failed: {err}"));
+                        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+                        let _ = self.telemetry_tx.send(st);
+                    }
+                    let _ = reply_tx.send(Err(Error::Io(err)));
+                    return Ok(true);
                 }
                 match self
                     .engine
@@ -1401,7 +1646,8 @@ impl Driver {
                 {
                     Ok(session_id) => {
                         self.session_store.note_allocated(session_id.number);
-                        self.pending_transfers.insert(session_id, bundle_id);
+                        self.pending_transfers
+                            .insert(session_id, (bundle_id, destination_engine));
                         let _ = reply_tx.send(Ok(ForwardBundleResult::Accepted));
                     }
                     Err(e) => {
@@ -1417,8 +1663,7 @@ impl Driver {
             } => {
                 self.static_peers.insert(engine_id, addr);
                 self.remove_dynamic_peer_entry(engine_id);
-                self.engine_to_addr.insert(engine_id, addr);
-                self.addr_to_engine.insert(addr, engine_id);
+                self.update_peer_addr_mapping(engine_id, addr);
                 if let Some(node) = node_id {
                     self.engine_to_node.insert(engine_id, node);
                 }
@@ -1428,9 +1673,8 @@ impl Driver {
                 self.static_peers.remove(&engine_id);
                 self.allow_ip_migration_peers.remove(&engine_id);
                 self.remove_dynamic_peer_entry(engine_id);
-                if let Some(addr) = self.engine_to_addr.remove(&engine_id) {
-                    self.addr_to_engine.remove(&addr);
-                }
+                self.engine_to_addr.remove(&engine_id);
+                self.addr_to_engine.retain(|_, &mut id| id != engine_id);
                 self.engine_to_node.remove(&engine_id);
                 Ok(true)
             }
@@ -1452,43 +1696,13 @@ impl Driver {
                 Ok(true)
             }
             DriverCommand::AbortActiveSessions { reply_tx } => {
-                self.engine.abort_all_sessions();
-                for (_, bundle_id) in self.pending_transfers.drain() {
-                    let _ = self
-                        .sink
-                        .transfer_outcome(&bundle_id, TransferOutcome::Failed)
-                        .await;
-                }
-                {
-                    let mut st = self.telemetry_tx.borrow().clone();
-                    st.ptt_tx = false;
-                    st.active_tx_sessions = 0;
-                    st.active_rx_sessions = 0;
-                    st.turnaround = None;
-                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                    let _ = self.telemetry_tx.send(st);
-                }
+                self.abort_and_reset_sessions().await;
                 let _ = reply_tx.send(());
                 Ok(true)
             }
             DriverCommand::Pause { reply_tx } => {
                 self.paused = true;
-                self.engine.abort_all_sessions();
-                for (_, bundle_id) in self.pending_transfers.drain() {
-                    let _ = self
-                        .sink
-                        .transfer_outcome(&bundle_id, TransferOutcome::Failed)
-                        .await;
-                }
-                {
-                    let mut st = self.telemetry_tx.borrow().clone();
-                    st.ptt_tx = false;
-                    st.active_tx_sessions = 0;
-                    st.active_rx_sessions = 0;
-                    st.turnaround = None;
-                    st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
-                    let _ = self.telemetry_tx.send(st);
-                }
+                self.abort_and_reset_sessions().await;
                 let _ = reply_tx.send(());
                 Ok(true)
             }
@@ -1498,7 +1712,9 @@ impl Driver {
                 Ok(true)
             }
             DriverCommand::Shutdown => {
-                for (_, bundle_id) in self.pending_transfers.drain() {
+                self.clear_green_reassemblies();
+                for (session, (bundle_id, peer)) in self.pending_transfers.drain() {
+                    let _ = self.closed_send_peers.insert_evicting(session, peer);
                     let _ = self
                         .sink
                         .transfer_outcome(&bundle_id, TransferOutcome::Failed)
@@ -1509,15 +1725,41 @@ impl Driver {
         }
     }
 
+    async fn abort_and_reset_sessions(&mut self) {
+        self.engine.abort_all_sessions();
+        self.clear_green_reassemblies();
+        for (session, (bundle_id, peer)) in self.pending_transfers.drain() {
+            let _ = self.closed_send_peers.insert_evicting(session, peer);
+            let _ = self
+                .sink
+                .transfer_outcome(&bundle_id, TransferOutcome::Failed)
+                .await;
+        }
+        let mut st = self.telemetry_tx.borrow().clone();
+        st.ptt_tx = false;
+        st.active_tx_sessions = 0;
+        st.active_rx_sessions = 0;
+        st.turnaround = None;
+        st.rtx_count = self.engine.rtx_count();
+        st.updated_at_ms = dtnpm_core::cla_supervisor::now_epoch_ms();
+        let _ = self.telemetry_tx.send(st);
+    }
+
     async fn drain_outputs_udp(&mut self, socket: &UdpSocket) -> Result<()> {
+        let mut sent = 0u64;
         while let Some((peer, bytes)) = self.engine.poll_output() {
             if let Some(&dest_addr) = self.engine_to_addr.get(&peer) {
                 if let Err(err) = socket.send_to(&bytes, dest_addr).await {
                     warn!("failed to send LTP datagram to {dest_addr}: {err}");
+                } else {
+                    sent = sent.saturating_add(1);
                 }
             } else {
                 warn!("no destination socket address configured for Engine {peer:?}");
             }
+        }
+        if sent > 0 {
+            self.sync_telemetry_counters(sent, 0, None);
         }
         Ok(())
     }
@@ -1568,7 +1810,8 @@ impl Driver {
                     });
                 }
                 Notice::TransmissionSessionCompleted { session } => {
-                    if let Some(bundle_id) = self.pending_transfers.remove(&session) {
+                    if let Some((bundle_id, peer)) = self.pending_transfers.remove(&session) {
+                        let _ = self.closed_send_peers.insert_evicting(session, peer);
                         debug!("transmission session {session:?} completed for bundle {bundle_id}");
                         let sink = self.sink.clone();
                         self.tasks.spawn(async move {
@@ -1579,7 +1822,9 @@ impl Driver {
                     }
                 }
                 Notice::TransmissionSessionCancelled { session, reason } => {
-                    if let Some(bundle_id) = self.pending_transfers.remove(&session) {
+                    self.remove_green_reassembly(&session);
+                    if let Some((bundle_id, peer)) = self.pending_transfers.remove(&session) {
+                        let _ = self.closed_send_peers.insert_evicting(session, peer);
                         warn!(
                             "transmission session {session:?} cancelled ({reason:?}) for bundle {bundle_id}"
                         );
@@ -1665,7 +1910,7 @@ impl Driver {
                             && self.green_reassemblies.len() >= max_green_reassemblies
                         {
                             // Sweep expired reassemblies before rejecting new sessions
-                            self.prune_expired_green_reassemblies(Duration::from_secs(60));
+                            self.prune_expired_green_reassemblies(self.green_reassembly_ttl);
                             if self.green_reassemblies.len() >= max_green_reassemblies {
                                 warn!(
                                     "too many concurrent Green reassemblies; dropping new session {:?}",
@@ -1673,6 +1918,14 @@ impl Driver {
                                 );
                                 continue;
                             }
+                        }
+
+                        // If the global Green buffer is near/at capacity, sweep expired entries
+                        // unconditionally before checking insertion so < 64 stale sessions cannot
+                        // starve fresh Green deliveries indefinitely.
+                        if self.total_green_bytes.saturating_add(data.len()) > max_total_green_bytes
+                        {
+                            self.prune_expired_green_reassemblies(self.green_reassembly_ttl);
                         }
 
                         let reassembly_result = {
@@ -2267,8 +2520,10 @@ mod tests {
             addr_to_engine: HashMap::new(),
             engine_to_node: HashMap::new(),
             pending_transfers: HashMap::new(),
+            closed_send_peers: BoundedMap::new(CLOSED_SEND_PEERS_CAPACITY),
             green_reassemblies: HashMap::new(),
             total_green_bytes: 0,
+            green_reassembly_ttl: DEFAULT_GREEN_REASSEMBLY_TTL,
             paused: true,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -2358,8 +2613,10 @@ mod tests {
             addr_to_engine: HashMap::new(),
             engine_to_node: HashMap::new(),
             pending_transfers: HashMap::new(),
+            closed_send_peers: BoundedMap::new(CLOSED_SEND_PEERS_CAPACITY),
             green_reassemblies: HashMap::new(),
             total_green_bytes: 0,
+            green_reassembly_ttl: DEFAULT_GREEN_REASSEMBLY_TTL,
             paused: false,
         };
         (driver, cmd_tx)
@@ -2596,5 +2853,347 @@ mod tests {
             Some(&static_2.0),
             "static peer 2 reverse mapping must survive addr_to_engine cap sweep"
         );
+    }
+
+    #[tokio::test]
+    async fn test_aud08_abort_and_pause_clear_green_reassemblies_and_bytes() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink { added, removed });
+        let (mut driver, _cmd_tx) = make_test_driver(sink, false);
+
+        let sid1 = SessionId {
+            originator: EngineId(2),
+            number: 1,
+        };
+        let mut r1 = GreenReassembly::new(EngineId(2), Instant::now());
+        r1.insert(
+            0,
+            &[0xAA; 1024],
+            Instant::now(),
+            &mut driver.total_green_bytes,
+            DEFAULT_MAX_TOTAL_GREEN_BYTES,
+        )
+        .unwrap();
+        driver.green_reassemblies.insert(sid1, r1);
+        assert_eq!(driver.green_reassemblies.len(), 1);
+        assert_eq!(driver.total_green_bytes, 1024);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        driver
+            .handle_command(DriverCommand::AbortActiveSessions { reply_tx })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap();
+        assert!(driver.green_reassemblies.is_empty());
+        assert_eq!(driver.total_green_bytes, 0);
+
+        // Repopulate and verify Pause clears green_reassemblies and total_green_bytes
+        let mut r2 = GreenReassembly::new(EngineId(3), Instant::now());
+        r2.insert(
+            0,
+            &[0xBB; 2048],
+            Instant::now(),
+            &mut driver.total_green_bytes,
+            DEFAULT_MAX_TOTAL_GREEN_BYTES,
+        )
+        .unwrap();
+        driver.green_reassemblies.insert(sid1, r2);
+        assert_eq!(driver.total_green_bytes, 2048);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        driver
+            .handle_command(DriverCommand::Pause { reply_tx })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap();
+        assert!(driver.green_reassemblies.is_empty());
+        assert_eq!(driver.total_green_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn test_aud08_green_reassembly_expires_unconditionally_below_session_cap() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink { added, removed });
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_green_reassemblies: 64,
+                max_total_green_bytes: 2048,
+                ..Config::default()
+            },
+            sink,
+            false,
+        );
+        driver.green_reassembly_ttl = Duration::from_millis(30);
+
+        // Only 2 sessions (< max_green_reassemblies = 64) completely saturate max_total_green_bytes
+        for n in 1..=2u64 {
+            let sid = SessionId {
+                originator: EngineId(2),
+                number: n,
+            };
+            let mut r = GreenReassembly::new(EngineId(2), Instant::now());
+            r.insert(
+                0,
+                &[0xCC; 1024],
+                Instant::now(),
+                &mut driver.total_green_bytes,
+                2048,
+            )
+            .unwrap();
+            driver.green_reassemblies.insert(sid, r);
+        }
+        assert_eq!(driver.green_reassemblies.len(), 2);
+        assert_eq!(driver.total_green_bytes, 2048);
+        assert!(driver.next_green_expiry_delay(Instant::now()).is_some());
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(
+            driver.next_green_expiry_delay(Instant::now()),
+            Some(Duration::ZERO)
+        );
+        driver.prune_expired_green_reassemblies(driver.green_reassembly_ttl);
+        assert!(driver.green_reassemblies.is_empty());
+        assert_eq!(driver.total_green_bytes, 0);
+    }
+
+    #[test]
+    fn test_aud08_green_take_complete_non_destructive_and_multi_chunk_fallback() {
+        let now = Instant::now();
+        let mut total_bytes = 10usize;
+        let mut r = GreenReassembly::new(EngineId(2), now);
+        // Simulate uncoalesced adjacent chunks [0..4) and [4..10)
+        r.chunks.insert(0, b"ABCD".to_vec());
+        r.chunks.insert(4, b"EFGHIJ".to_vec());
+        r.stored_bytes = 10;
+
+        // Incomplete (total_len not yet known) -> must return None without destroying chunks
+        assert_eq!(r.take_complete(&mut total_bytes), None);
+        assert_eq!(r.chunks.len(), 2);
+        assert_eq!(r.stored_bytes, 10);
+        assert_eq!(total_bytes, 10);
+
+        // Gap before total_len -> must return None without destroying chunks
+        r.total_len = Some(12);
+        assert_eq!(r.take_complete(&mut total_bytes), None);
+        assert_eq!(r.chunks.len(), 2);
+        assert_eq!(r.stored_bytes, 10);
+        assert_eq!(total_bytes, 10);
+
+        // Exact contiguous multi-chunk coverage -> assembles cleanly and zeroes counters
+        r.total_len = Some(10);
+        let assembled = r
+            .take_complete(&mut total_bytes)
+            .expect("multi-chunk contiguous reassembly must succeed");
+        assert_eq!(assembled, b"ABCDEFGHIJ");
+        assert!(r.chunks.is_empty());
+        assert_eq!(r.stored_bytes, 0);
+        assert_eq!(total_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn test_aud05_drain_kiss_outputs_peek_before_pop_preserves_ack_on_abort_and_write_error()
+    {
+        use core::num::NonZeroU64;
+        use hardy_ltp::segment::{ReportSegment, SegmentBody};
+        use tokio::net::TcpListener;
+
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink { added, removed });
+        let (mut driver, _cmd_tx) = make_test_driver(sink, false);
+
+        // Queue a high-priority ReportAck into outbound_ctrl via an incoming ReportSegment
+        let rs = Segment {
+            session: SessionId {
+                originator: EngineId(1),
+                number: 42,
+            },
+            header_ext: Vec::new(),
+            trailer_ext: Vec::new(),
+            body: SegmentBody::Report(ReportSegment {
+                report_serial: NonZeroU64::new(7).unwrap(),
+                checkpoint_serial: 1,
+                upper_bound: 10,
+                lower_bound: 0,
+                claims: Vec::new(),
+            }),
+        }
+        .encode_to_vec();
+        driver
+            .engine
+            .handle_incoming_segment(EngineId(2), &rs, 1_000)
+            .unwrap();
+        assert_eq!(driver.engine.outbound_ctrl_len(), 1);
+        let expected_ra = driver.engine.peek_ctrl_output().unwrap().1.to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = client_res.unwrap();
+        let (server, _) = server_res.unwrap();
+        let (_reader, mut writer) = client.into_split();
+
+        let pacing = KissPacingConfig {
+            min_frame_len: 0,
+            rate_limit_bytes_per_sec: Some(10), // Very slow rate so acquire blocks
+            burst_capacity_bytes: 0,
+            half_duplex: false,
+            turnaround_mode: TurnaroundMode::WaitForReport,
+            turnaround_timeout: Duration::from_secs(3),
+            dwell_time: Duration::from_millis(100),
+        };
+        let mut pacer = HalfDuplexPacer::new(&pacing);
+
+        // 1. Abort during shaper.acquire() MUST NOT lose the peeked ReportAck
+        let mut slow_bucket = Some(LeakyBucket::new(10, 0));
+        let notify = driver.abort_notify.clone();
+        let notifier = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            notify.notify_waiters();
+        });
+        let abort_outcome = driver
+            .drain_kiss_outputs(&mut writer, addr, 0, &pacing, &mut slow_bucket, &mut pacer)
+            .await;
+        notifier.await.unwrap();
+        assert!(matches!(abort_outcome, KissDrainOutcome::Aborted));
+        assert_eq!(
+            driver.engine.outbound_ctrl_len(),
+            1,
+            "ReportAck must remain queued when aborted during shaper.acquire()"
+        );
+        assert_eq!(driver.engine.peek_ctrl_output().unwrap().1, expected_ra);
+
+        // 2. Write error on writer.write_all() MUST NOT lose the peeked ReportAck
+        drop(server);
+        // Shut down the write half locally so write_all fails deterministically with BrokenPipe/Shutdown
+        writer.shutdown().await.unwrap();
+        let mut no_bucket = None;
+        let err_outcome = driver
+            .drain_kiss_outputs(&mut writer, addr, 0, &pacing, &mut no_bucket, &mut pacer)
+            .await;
+        assert!(matches!(err_outcome, KissDrainOutcome::WriteError));
+        assert_eq!(
+            driver.engine.outbound_ctrl_len(),
+            1,
+            "ReportAck must remain queued when writer.write_all() fails"
+        );
+        assert_eq!(driver.engine.peek_ctrl_output().unwrap().1, expected_ra);
+    }
+
+    #[tokio::test]
+    async fn test_static_peer_ephemeral_port_rotation_keeps_addr_to_engine_bounded() {
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink { added, removed });
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_udp_peer_map_entries: 8,
+                ..Config::default()
+            },
+            sink,
+            false,
+        );
+
+        let peer = EngineId(20);
+        let initial_addr = SocketAddr::from(([127, 0, 0, 1], 10000));
+        driver.static_peers.insert(peer, initial_addr);
+        driver.update_peer_addr_mapping(peer, initial_addr);
+
+        // Rotate static peer across 50 ephemeral ports (> max_udp_peer_map_entries = 8)
+        for port in 10001..=10050u16 {
+            let new_addr = SocketAddr::from(([127, 0, 0, 1], port));
+            driver.update_peer_addr_mapping(peer, new_addr);
+        }
+
+        assert_eq!(
+            driver.addr_to_engine.len(),
+            1,
+            "superseded ephemeral ports must be evicted so addr_to_engine never grows unboundedly"
+        );
+        assert_eq!(
+            driver
+                .addr_to_engine
+                .get(&SocketAddr::from(([127, 0, 0, 1], 10050))),
+            Some(&peer)
+        );
+
+        // UnregisterPeer must leave zero reverse entries for the peer
+        driver
+            .handle_command(DriverCommand::UnregisterPeer { engine_id: peer })
+            .await
+            .unwrap();
+        assert!(driver.addr_to_engine.is_empty());
+        assert!(driver.engine_to_addr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_aud08_drain_notices_prunes_expired_green_before_global_cap_reject() {
+        use hardy_ltp::segment::{DataSegKind, DataSegment, SegmentBody};
+
+        let added = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let removed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = Arc::new(RecordingPeerSink { added, removed });
+        let (mut driver, _cmd_tx) = make_test_driver_with_config(
+            Config {
+                max_green_reassemblies: 64,
+                max_total_green_bytes: 128,
+                max_green_bundle_size: 128,
+                ..Config::default()
+            },
+            sink,
+            false,
+        );
+        driver.green_reassembly_ttl = Duration::from_millis(25);
+
+        // Saturate max_total_green_bytes with just 2 stale sessions (< max_green_reassemblies = 64)
+        for n in 1..=2u64 {
+            let sid = SessionId {
+                originator: EngineId(2),
+                number: n,
+            };
+            let mut r = GreenReassembly::new(EngineId(2), Instant::now());
+            r.insert(
+                0,
+                &[0xAA; 64],
+                Instant::now(),
+                &mut driver.total_green_bytes,
+                128,
+            )
+            .unwrap();
+            driver.green_reassemblies.insert(sid, r);
+        }
+        assert_eq!(driver.total_green_bytes, 128);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Feed a fresh multi-segment Green fragment via Engine -> drain_notices must sweep the
+        // expired sessions before rejecting on max_total_green_bytes and accept the new fragment!
+        let fresh_sid = SessionId {
+            originator: EngineId(2),
+            number: 99,
+        };
+        let seg = Segment {
+            session: fresh_sid,
+            header_ext: Vec::new(),
+            trailer_ext: Vec::new(),
+            body: SegmentBody::Data(DataSegment {
+                client_service: 1,
+                offset: 0,
+                kind: DataSegKind::Green,
+                data: &[0x55; 64],
+            }),
+        }
+        .encode_to_vec();
+        driver
+            .engine
+            .handle_incoming_segment(EngineId(2), &seg, 1_000)
+            .unwrap();
+        driver.drain_notices().await.unwrap();
+
+        assert_eq!(driver.green_reassemblies.len(), 1);
+        assert!(driver.green_reassemblies.contains_key(&fresh_sid));
+        assert_eq!(driver.total_green_bytes, 64);
     }
 }

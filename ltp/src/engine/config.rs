@@ -42,6 +42,14 @@ pub struct EngineConfig {
     pub max_report_serials_seen: usize,
     /// Maximum number of outbound encoded segments buffered awaiting transmission (default 4096, clamped >= 1).
     pub max_outbound_segments: usize,
+    /// Maximum concurrent active send sessions (default 1024, clamped >= 1).
+    pub max_send_sessions: usize,
+    /// Maximum dynamically learned per-peer RTT timing entries (default 1024, clamped >= 1).
+    pub max_peer_timings: usize,
+    /// Maximum disjoint out-of-order red fragments / claim runs tracked per session (default 1024, clamped >= 1).
+    pub max_sparse_fragments_per_session: usize,
+    /// Maximum pending client-service notices queued awaiting `poll_notice()` (default 1024, clamped >= 1).
+    pub max_notices: usize,
     /// Allowed client service IDs (RFC 5326 §6.2).
     /// If `None`, any client service ID is accepted. If `Some(services)`, segments targeting
     /// an unregistered client service ID trigger session cancellation with `CR(UNREACH)`.
@@ -68,6 +76,10 @@ impl Default for EngineConfig {
             max_rxmt_cycles: 10,
             max_report_serials_seen: 256,
             max_outbound_segments: 4096,
+            max_send_sessions: 1024,
+            max_peer_timings: 1024,
+            max_sparse_fragments_per_session: 1024,
+            max_notices: 1024,
             allowed_client_services: None,
         }
     }

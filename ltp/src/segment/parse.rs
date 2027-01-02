@@ -26,7 +26,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn sdnv(&mut self) -> Result<u64, ParseError> {
-        let (val, consumed) = sdnv::decode(&self.buf[self.pos..])?;
+        let slice = self.buf.get(self.pos..).ok_or(ParseError::Truncated)?;
+        let (val, consumed) = sdnv::decode(slice)?;
         self.pos += consumed;
         Ok(val)
     }
@@ -57,24 +58,7 @@ impl<'a> Segment<'a> {
     /// Returns [`ParseError`] if the segment is malformed or truncated.
     pub fn parse(buf: &'a [u8]) -> Result<(Self, usize), ParseError> {
         let mut cursor = Cursor { buf, pos: 0 };
-
-        let control_byte = cursor.u8()?;
-        let version = control_byte >> 4;
-        if version != 0 {
-            return Err(ParseError::BadVersion(version));
-        }
-
-        let type_code = control_byte & 0x0F;
-        if matches!(type_code, 5 | 6 | 10 | 11) {
-            return Err(ParseError::UndefinedType(type_code));
-        }
-
-        let originator = EngineId(cursor.sdnv()?);
-        let session_num = cursor.sdnv()?;
-        let session = SessionId {
-            originator,
-            number: session_num,
-        };
+        let (type_code, session) = parse_header(&mut cursor)?;
 
         let ext_counts = cursor.u8()?;
         let header_ext = parse_extensions(&mut cursor, ext_counts >> 4)?;
@@ -101,22 +85,32 @@ impl<'a> Segment<'a> {
     /// Returns [`ParseError`] if the control byte or session SDNVs are malformed.
     pub fn peek_session(buf: &[u8]) -> Result<SessionId, ParseError> {
         let mut cursor = Cursor { buf, pos: 0 };
-        let control_byte = cursor.u8()?;
-        let version = control_byte >> 4;
-        if version != 0 {
-            return Err(ParseError::BadVersion(version));
-        }
-        let type_code = control_byte & 0x0F;
-        if matches!(type_code, 5 | 6 | 10 | 11) {
-            return Err(ParseError::UndefinedType(type_code));
-        }
-        let originator = EngineId(cursor.sdnv()?);
-        let session_num = cursor.sdnv()?;
-        Ok(SessionId {
+        let (_, session) = parse_header(&mut cursor)?;
+        Ok(session)
+    }
+}
+
+fn parse_header(cursor: &mut Cursor<'_>) -> Result<(u8, SessionId), ParseError> {
+    let control_byte = cursor.u8()?;
+    let version = control_byte >> 4;
+    if version != 0 {
+        return Err(ParseError::BadVersion(version));
+    }
+
+    let type_code = control_byte & 0x0F;
+    if matches!(type_code, 5 | 6 | 10 | 11) {
+        return Err(ParseError::UndefinedType(type_code));
+    }
+
+    let originator = EngineId(cursor.sdnv()?);
+    let session_num = cursor.sdnv()?;
+    Ok((
+        type_code,
+        SessionId {
             originator,
             number: session_num,
-        })
-    }
+        },
+    ))
 }
 
 fn parse_extensions<'a>(
